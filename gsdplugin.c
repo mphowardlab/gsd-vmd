@@ -1130,13 +1130,11 @@ static int read_gsd_bonds(void* mydata,
  * \param mydata GSD trajectory
  * \param meta VMD trajectory metadata (output)
  *
- * The count of frames is set from the GSD trajectory. GSD almost always has
- * velocities stored in frame 0 unless the system was initialized to all 0s,
- * even if the user set them to "static" so that they aren't logged during the
- * simulation. Unfortunately, there's no way to tell if the intention is to use
- * the velocities from frame 0 (which may have been hacked to use as some coloring
- * field) statically, or if the intention is to omit them, and so velocities are
- * always read if we can find the chunk.
+ * The count of frames is set from the GSD trajectory. Velocities are reported
+ * if any frame has them. Frame 0 often has none even so: gsd.hoomd leaves out
+ * chunks that hold the schema's default, so a system started at rest has
+ * velocities only in later frames. A frame without velocities reads those of
+ * frame 0, or zero.
  *
  * \returns MOLFILE_SUCCESS
  */
@@ -1146,8 +1144,17 @@ static int read_gsd_timestep_metadata(void* mydata, molfile_timestep_metadata_t*
 
     meta->count = gsd->numframes;
 
-    const struct gsd_index_entry* entry = gsd_find_chunk(gsd->handle, 0, "particles/velocity");
-    meta->has_velocities = (entry != NULL);
+    // the file's list of chunk names covers every frame; it matches names by prefix
+    meta->has_velocities = 0;
+    const char* name = NULL;
+    while ((name = gsd_find_matching_chunk_name(gsd->handle, "particles/velocity", name)) != NULL)
+        {
+        if (strcmp(name, "particles/velocity") == 0)
+            {
+            meta->has_velocities = 1;
+            break;
+            }
+        }
 
     return MOLFILE_SUCCESS;
     }
@@ -1307,7 +1314,7 @@ static int read_gsd_frame(gsd_trajectory_t* gsd,
         return MOLFILE_ERROR;
         }
 
-    // read frame velocities, defaulting to frame 0
+    // read frame velocities, defaulting to frame 0, then to the schema's default of zero
     if (ts->velocities != NULL)
         {
         retval = read_float_chunk(gsd->handle,
@@ -1328,6 +1335,11 @@ static int read_gsd_frame(gsd_trajectory_t* gsd,
                                       3,
                                       buffer,
                                       buffer_capacity);
+            }
+        if (retval == 1)
+            {
+            memset(ts->velocities, 0, (size_t)gsd->natoms * 3 * sizeof(float));
+            retval = GSD_SUCCESS;
             }
         if (retval != GSD_SUCCESS)
             {
@@ -1361,7 +1373,7 @@ static int read_gsd_frame(gsd_trajectory_t* gsd,
  * HOOMD's triclinic tilt factors to the angles required by VMD. Particle positions
  * are read for each frame (an error is raised if the positions are not present).
  * The velocities are optionally (but in practice basically always) read from the
- * file, and default to frame 0 if necessary.
+ * file, and default to frame 0, then to zero.
  *
  * If \a ts is NULL, then the frame is simply skipped. In both cases, the frame
  * counter is advanced in \a mydata.

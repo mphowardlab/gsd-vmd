@@ -30,6 +30,24 @@ std::string one_frame_in(const std::string& name, const float* box)
     w.end_frame();
     return w.close();
     }
+
+//! Write two frames of a system that starts at rest: only frame 1 has velocities
+/*!
+ * gsd.hoomd leaves out chunks that hold the schema's default, so velocities of zero are not
+ * written to frame 0.
+ */
+std::string starts_at_rest(const std::string& name)
+    {
+    const float position1[6] = {1.5f, 2.5f, 3.5f, 4.5f, 5.5f, 6.5f};
+    const float velocity1[6] = {-1, -2, -3, -4, -5, -6};
+    GsdWriter w(name);
+    write_two_particles(w);
+    w.end_frame();
+    w.chunk("particles/position", 2, 3, position1);
+    w.chunk("particles/velocity", 2, 3, velocity1);
+    w.end_frame();
+    return w.close();
+    }
     } // namespace
 
 TEST_CASE("A HOOMD-written file has the expected frame", "[timestep][valid]")
@@ -360,4 +378,39 @@ TEST_CASE("A file without velocities reports none", "[timestep][valid]")
     REQUIRE(f.read_metadata(meta) == MOLFILE_SUCCESS);
     CHECK(meta.count == 1);
     CHECK(meta.has_velocities == 0);
+    }
+
+TEST_CASE("Velocities first written after frame 0 are reported", "[timestep][valid]")
+    {
+    GSDPlugin p;
+    OpenFile f(p(), starts_at_rest("timestep_velocity_later"));
+    REQUIRE(f.is_open());
+    REQUIRE(f.read_structure() == MOLFILE_SUCCESS);
+
+    molfile_timestep_metadata_t meta;
+    REQUIRE(f.read_metadata(meta) == MOLFILE_SUCCESS);
+    CHECK(meta.has_velocities == 1);
+
+    REQUIRE(p()->read_next_timestep(f.handle(), f.natoms(), NULL) == MOLFILE_SUCCESS);
+    molfile_timestep_t ts;
+    std::vector<float> coords, velocities;
+    REQUIRE(f.read_frame(ts, coords, velocities, true) == MOLFILE_SUCCESS);
+    CHECK(velocities[0] == Approx(-1.0));
+    CHECK(velocities[5] == Approx(-6.0));
+    }
+
+TEST_CASE("Velocities missing from a frame and from frame 0 read as zero", "[timestep][valid]")
+    {
+    // zero is the schema's default velocity
+    GSDPlugin p;
+    OpenFile f(p(), starts_at_rest("timestep_velocity_default"));
+    REQUIRE(f.is_open());
+    REQUIRE(f.read_structure() == MOLFILE_SUCCESS);
+
+    molfile_timestep_t ts;
+    std::vector<float> coords, velocities;
+    REQUIRE(f.read_frame(ts, coords, velocities, true) == MOLFILE_SUCCESS);
+    for (size_t i = 0; i < velocities.size(); ++i)
+        CHECK(velocities[i] == 0.0f);
+    CHECK(coords[0] == Approx(1.0));
     }
