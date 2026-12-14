@@ -128,6 +128,19 @@ TEST_CASE("Corrupt GSD files are rejected", "[open][malformed][gsd-open-leaks]")
         OpenFile f(p(), with_corrupt_index("open_corrupt_index"));
         CHECK_FALSE(f.is_open());
         }
+
+    SECTION("index larger than the file")
+        {
+        // 2^59 more entries of 32 bytes each is 2^64 bytes more, which wraps around to nothing
+        // when the size is computed in 64 bits; GSD 4.2.0 checked that size, then read the
+        // index far past its end
+        const std::string path = two_particles("open_index_overflow");
+        const gsd_header header = read_header(path);
+        const uint64_t entries = (uint64_t(1) << 59) + header.index_allocated_entries;
+        overwrite(path, offsetof(gsd_header, index_allocated_entries), &entries, sizeof(entries));
+        OpenFile f(p(), path);
+        CHECK_FALSE(f.is_open());
+        }
     }
 
 // Hidden, and without an area tag so that "[open]" does not select it: it needs close_logger

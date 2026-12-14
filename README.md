@@ -62,7 +62,9 @@ vmd -e ethanol.tcl
 
 ## Source code
 **GSD**: The GSD library (https://github.com/glotzerlab/gsd) is used for
-file reading under the following license:
+file reading. `gsd.c` carries local changes, marked `gsd-vmd:`. It rejects a
+header whose index size overflows. Keep them when updating GSD. The library is
+used under the following license:
 
     Copyright (c) 2016-2025 The Regents of the University of Michigan
     All rights reserved.

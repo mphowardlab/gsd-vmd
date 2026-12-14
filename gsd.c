@@ -624,9 +624,11 @@ inline static int gsd_index_buffer_map(struct gsd_index_buffer* buf, struct gsd_
         }
 
     // validate that the index block exists inside the file
-    if (handle->header.index_location
-            + sizeof(struct gsd_index_entry) * handle->header.index_allocated_entries
-        > (uint64_t)handle->file_size)
+    // gsd-vmd: divide rather than multiply, so that a huge entry count cannot wrap around and pass
+    if (handle->header.index_location > (uint64_t)handle->file_size
+        || handle->header.index_allocated_entries
+               > ((uint64_t)handle->file_size - handle->header.index_location)
+                     / sizeof(struct gsd_index_entry))
         {
         return GSD_ERROR_FILE_CORRUPT;
         }
