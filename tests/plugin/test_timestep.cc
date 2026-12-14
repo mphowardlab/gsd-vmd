@@ -414,3 +414,27 @@ TEST_CASE("Velocities missing from a frame and from frame 0 read as zero", "[tim
         CHECK(velocities[i] == 0.0f);
     CHECK(coords[0] == Approx(1.0));
     }
+
+TEST_CASE("A frame without positions uses those of frame 0", "[timestep][valid]")
+    {
+    // gsd.hoomd leaves out positions that equal frame 0's; v0.6.0 stopped reading at that frame
+    const uint64_t step1 = 100;
+    GsdWriter w("timestep_static_positions");
+    write_two_particles(w);
+    w.end_frame();
+    w.chunk("configuration/step", 1, 1, &step1);
+    w.end_frame();
+
+    GSDPlugin p;
+    OpenFile f(p(), w.close());
+    REQUIRE(f.is_open());
+    REQUIRE(f.read_structure() == MOLFILE_SUCCESS);
+
+    REQUIRE(p()->read_next_timestep(f.handle(), f.natoms(), NULL) == MOLFILE_SUCCESS);
+    molfile_timestep_t ts;
+    std::vector<float> coords, velocities;
+    REQUIRE(f.read_frame(ts, coords, velocities, false) == MOLFILE_SUCCESS);
+    CHECK(ts.physical_time == Approx(100.0));
+    for (size_t i = 0; i < coords.size(); ++i)
+        CHECK(coords[i] == Approx(float(i + 1)));
+    }

@@ -1297,7 +1297,7 @@ static int read_gsd_frame(gsd_trajectory_t* gsd,
         ts->gamma = 90.0f;
         }
 
-    // read positions
+    // read positions, defaulting to frame 0: gsd.hoomd leaves out positions that equal frame 0's
     retval = read_float_chunk(gsd->handle,
                               ts->coords,
                               gsd->frame,
@@ -1306,6 +1306,17 @@ static int read_gsd_frame(gsd_trajectory_t* gsd,
                               3,
                               buffer,
                               buffer_capacity);
+    if (retval == 1)
+        {
+        retval = read_float_chunk(gsd->handle,
+                                  ts->coords,
+                                  0,
+                                  "particles/position",
+                                  gsd->natoms,
+                                  3,
+                                  buffer,
+                                  buffer_capacity);
+        }
     if (retval != GSD_SUCCESS)
         {
         vmdcon_printf(VMDCON_ERROR,
@@ -1371,7 +1382,7 @@ static int read_gsd_frame(gsd_trajectory_t* gsd,
  * The timestep (integer) is reported as the "physical time" of the current frame.
  * The simulation box is also reported for each frame, and is converted from
  * HOOMD's triclinic tilt factors to the angles required by VMD. Particle positions
- * are read for each frame (an error is raised if the positions are not present).
+ * are read for each frame, and default to frame 0.
  * The velocities are optionally (but in practice basically always) read from the
  * file, and default to frame 0, then to zero.
  *
