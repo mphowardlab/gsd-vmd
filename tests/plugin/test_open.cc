@@ -12,6 +12,7 @@
 #include "paths.h"
 
 #include <cstddef>
+#include <dlfcn.h>
 #include <fstream>
 #include <stdexcept>
 #include <string>
@@ -127,6 +128,28 @@ TEST_CASE("Corrupt GSD files are rejected", "[open][malformed][gsd-open-leaks]")
         OpenFile f(p(), with_corrupt_index("open_corrupt_index"));
         CHECK_FALSE(f.is_open());
         }
+    }
+
+// Hidden, and without an area tag so that "[open]" does not select it: it needs close_logger
+// preloaded, so ctest runs it as its own entry, gsdplugin-close-once.
+TEST_CASE("A file GSD rejects has its descriptor closed once", "[.close]")
+    {
+    // gsd_open closes the file itself when it fails; closing it again could close a descriptor
+    // that another thread has opened in the meantime
+    typedef int (*counter_t)(void);
+    counter_t bad_closes
+        = reinterpret_cast<counter_t>(dlsym(RTLD_DEFAULT, "close_logger_bad_closes"));
+    if (!bad_closes)
+        FAIL("close() is not being counted: run this test with ctest -R gsdplugin-close-once");
+
+    const std::string path = with_corrupt_index("close_once_corrupt_index");
+    const int before = bad_closes();
+        {
+        GSDPlugin p;
+        OpenFile f(p(), path);
+        CHECK_FALSE(f.is_open());
+        }
+    CHECK(bad_closes() == before);
     }
 
 TEST_CASE("Only the HOOMD schema before version 3 is read", "[open][malformed]")

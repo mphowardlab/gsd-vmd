@@ -213,6 +213,7 @@ static void free_typemap(typemap_t* typemap)
 typedef struct
     {
     gsd_handle_t* handle; //!< GSD file handle
+    bool is_open;         //!< True once \a handle has been opened successfully
     int frame;            //!< Current frame index
     int numframes;        //!< Number of frames in gsd file
     int natoms;           //!< Number of atoms in first frame
@@ -247,6 +248,7 @@ static gsd_trajectory_t* allocate_gsd_trajectory()
         }
 
     // finish default initializations
+    gsd->is_open = false;
     gsd->frame = 0;
     gsd->numframes = 0;
     gsd->natoms = 0;
@@ -264,7 +266,7 @@ static gsd_trajectory_t* allocate_gsd_trajectory()
  *
  * \post All memory is freed and \a gsd is set to NULL.
  *
- * The GSD file handle is closed, internal pointers to memory are freed, and
+ * The GSD file handle is closed if it was opened, internal pointers to memory are freed, and
  * the trajectory memory is deallocated.
  *
  * This function is safe to call even if \a gsd is not allocated.
@@ -274,7 +276,8 @@ static void free_gsd_trajectory(gsd_trajectory_t* gsd)
     if (!gsd)
         return;
 
-    if (gsd->handle)
+    // gsd_open closes the file itself when it fails, so only close a handle that opened
+    if (gsd->handle && gsd->is_open)
         {
         gsd_close(gsd->handle);
         }
@@ -409,6 +412,7 @@ static void* open_gsd_read(const char* filename, const char* filetype, int* nato
         free_gsd_trajectory(gsd);
         return NULL;
         }
+    gsd->is_open = true;
 
     // validate schema
     if (strcmp(gsd->handle->header.schema, "hoomd") != 0)

@@ -41,6 +41,27 @@ add_test(NAME gsdplugin COMMAND test_gsdplugin "~[.]~[gsd-open-leaks]")
 add_test(NAME gsdplugin-gsd-open-leaks COMMAND test_gsdplugin "[gsd-open-leaks]")
 set_tests_properties(gsdplugin-gsd-open-leaks PROPERTIES ENVIRONMENT "ASAN_OPTIONS=detect_leaks=0")
 
+# A file the GSD library rejects must have its descriptor closed once. close_logger counts closes
+# of descriptors that are not open; it is preloaded for this test only.
+if (UNIX)
+    add_library(close_logger SHARED harness/close_logger.c)
+    target_link_libraries(close_logger ${CMAKE_DL_LIBS})
+    if (GSDVMD_SANITIZE)
+        # it is loaded before the sanitizer runtime has started, so it must not be instrumented
+        target_compile_options(close_logger PRIVATE -fno-sanitize=all)
+        set_target_properties(close_logger PROPERTIES LINK_FLAGS -fno-sanitize=all)
+    endif ()
+    add_dependencies(test_gsdplugin close_logger)
+    if (APPLE)
+        set(GSDVMD_PRELOAD DYLD_INSERT_LIBRARIES)
+    else ()
+        set(GSDVMD_PRELOAD LD_PRELOAD)
+    endif ()
+    add_test(NAME gsdplugin-close-once COMMAND test_gsdplugin "[.close]")
+    set_tests_properties(gsdplugin-close-once PROPERTIES ENVIRONMENT
+        "${GSDVMD_PRELOAD}=$<TARGET_FILE:close_logger>;ASAN_OPTIONS=verify_asan_link_order=0:detect_leaks=0")
+endif ()
+
 find_program(VALGRIND valgrind)
 # valgrind cannot run a program built with AddressSanitizer
 if(VALGRIND AND NOT GSDVMD_SANITIZE)

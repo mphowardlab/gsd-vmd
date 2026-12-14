@@ -40,7 +40,9 @@ out of your build directory. If you have valgrind installed, a memcheck
 will also be run to detect memory leaks. To also catch reads and writes
 outside the plugin's buffers, configure a separate build with
 `-DGSDVMD_SANITIZE=ON`, which enables AddressSanitizer and
-UndefinedBehaviorSanitizer.
+UndefinedBehaviorSanitizer. On Linux and macOS, ctest also runs a test that
+preloads a library counting calls to `close()`, to check that a file the GSD
+library rejects has its descriptor closed only once.
 
 The tests are in `tests/plugin`, one file for each part of the plugin (opening
 files, structure, bonds, frames). Each test writes the GSD file it reads, so the
