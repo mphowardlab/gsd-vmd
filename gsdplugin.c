@@ -135,7 +135,8 @@ typedef struct
  *
  * When \a ntypes is 0 or the call fails, all memory is freed and pointers are nulled. When \a
  * ntypes is greater than 0, memory for the map is allocated and each entry initialized to a NULL
- * pointer when the call is successful.
+ * pointer when the call is successful. One more entry, always NULL, ends the list, because VMD
+ * asks for bond type names as a NULL terminated list.
  *
  * \warning Any values stored in the map are lost on reallocation.
  */
@@ -158,7 +159,7 @@ static int reallocate_typemap(typemap_t* typemap, int ntypes)
     typemap->ntypes = ntypes;
     if (ntypes > 0)
         {
-        typemap->type = (char**)safe_malloc(ntypes, 1, sizeof(char*));
+        typemap->type = (char**)safe_malloc((size_t)ntypes + 1, 1, sizeof(char*));
         // quit early on failed allocation
         if (!typemap->type)
             {
@@ -166,8 +167,8 @@ static int reallocate_typemap(typemap_t* typemap, int ntypes)
             return -1;
             }
 
-        // otherwise null every type pointer
-        for (int i = 0; i < typemap->ntypes; ++i)
+        // otherwise null every type pointer, and the one that ends the list
+        for (int i = 0; i <= typemap->ntypes; ++i)
             {
             typemap->type[i] = NULL;
             }
@@ -230,6 +231,7 @@ typedef struct
     int nbonds;         //!< Number of bonds
     int* bond_from;     //!< First particle in bond (1-indexed)
     int* bond_to;       //!< Second particle in bond (1-indexed)
+    int* bond_type;     //!< Type of each bond, or NULL if the file names no bond types
     typemap_t* bondmap; //!< Bond map
     } gsd_trajectory_t;
 
@@ -265,6 +267,7 @@ static gsd_trajectory_t* allocate_gsd_trajectory()
     gsd->nbonds = 0;
     gsd->bond_from = NULL;
     gsd->bond_to = NULL;
+    gsd->bond_type = NULL;
 
     return gsd;
     }
@@ -297,6 +300,7 @@ static void free_gsd_trajectory(gsd_trajectory_t* gsd)
 
     SAFE_FREE(gsd->bond_from);
     SAFE_FREE(gsd->bond_to);
+    SAFE_FREE(gsd->bond_type);
 
     SAFE_FREE(gsd);
     }
@@ -1012,7 +1016,9 @@ static int read_gsd_structure(void* mydata, int* optflags, molfile_atom_t* atoms
  * HOOMD GSD does not supply any bond order data, so \a bondorder is set to
  * a NULL pointer. Bonds are read in, checked against the number of particles,
  * and converted to VMD 1-indexing. Bond names are read in using a typemap_t,
- * and are stored in the GSD trajectory \a mydata.
+ * and are stored in the GSD trajectory \a mydata. Each bond's type is read
+ * from its type id, which defaults to 0; a file without bond type names gives
+ * no types, and \a bondtype is set to a NULL pointer.
  */
 static int read_gsd_bonds(void* mydata,
                           int* nbonds,
@@ -1107,10 +1113,43 @@ static int read_gsd_bonds(void* mydata,
         gsd->bond_to[i] = (int)second + 1;
         }
     SAFE_FREE(bonds);
+
+    // the type of each bond, which defaults to the first; the schema's default list of bond types
+    // is empty, so without type names bonds have no type
+    if (retval == GSD_SUCCESS && gsd->bondmap->ntypes > 0)
+        {
+        gsd->bond_type = (int*)calloc(N, sizeof(int));
+        if (!gsd->bond_type)
+            {
+            vmdcon_printf(VMDCON_ERROR, "gsdplugin) Failed to allocate memory for bond types\n");
+            retval = GSD_ERROR_MEMORY_ALLOCATION_FAILED;
+            }
+        else
+            {
+            retval = read_chunk(gsd->handle, gsd->bond_type, 0, "bonds/typeid", N, 1, CHUNK_INT32);
+            if (retval == 1)
+                retval = GSD_SUCCESS;
+            }
+        for (uint32_t i = 0; retval == GSD_SUCCESS && i < N; ++i)
+            {
+            const unsigned int typeid_i = (unsigned int)gsd->bond_type[i];
+            if (typeid_i >= (unsigned int)gsd->bondmap->ntypes)
+                {
+                vmdcon_printf(VMDCON_ERROR,
+                              "gsdplugin) Invalid type ID %u for bond %u (max: %d)\n",
+                              typeid_i,
+                              i,
+                              gsd->bondmap->ntypes - 1);
+                retval = GSD_ERROR_FILE_CORRUPT;
+                }
+            }
+        }
+
     if (retval != GSD_SUCCESS)
         {
         SAFE_FREE(gsd->bond_from);
         SAFE_FREE(gsd->bond_to);
+        SAFE_FREE(gsd->bond_type);
         return MOLFILE_ERROR;
         }
 
@@ -1119,6 +1158,7 @@ static int read_gsd_bonds(void* mydata,
     *nbonds = gsd->nbonds;
     *from = gsd->bond_from;
     *to = gsd->bond_to;
+    *bondtype = gsd->bond_type;
     *nbondtypes = gsd->bondmap->ntypes;
     *bondtypename = gsd->bondmap->type;
 

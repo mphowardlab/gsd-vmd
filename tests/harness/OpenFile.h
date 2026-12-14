@@ -60,8 +60,12 @@ class OpenFile
         return read_structure(atoms);
         }
 
-    //! Read the bonds into \a from and \a to (1-indexed) and the bond type names into \a names
-    int read_bonds(std::vector<int>& from, std::vector<int>& to, std::vector<std::string>& names)
+    //! Read the bonds into \a from and \a to (1-indexed), the type of each into \a types (empty if
+    //! the plugin gives none), and the bond type names into \a names
+    int read_bonds(std::vector<int>& from,
+                   std::vector<int>& to,
+                   std::vector<int>& types,
+                   std::vector<std::string>& names)
         {
         int nbonds = 0, nbondtypes = 0;
         int *pfrom = NULL, *pto = NULL, *bondtype = NULL;
@@ -77,8 +81,18 @@ class OpenFile
                                          &bondtypename);
         from.assign(pfrom, pfrom + nbonds);
         to.assign(pto, pto + nbonds);
+        if (bondtype)
+            types.assign(bondtype, bondtype + nbonds);
+        else
+            types.clear();
         names.assign(bondtypename, bondtypename + nbondtypes);
         return retval;
+        }
+
+    int read_bonds(std::vector<int>& from, std::vector<int>& to, std::vector<std::string>& names)
+        {
+        std::vector<int> types;
+        return read_bonds(from, to, types, names);
         }
 
     int read_bonds()
