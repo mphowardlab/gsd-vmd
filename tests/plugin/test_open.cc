@@ -239,6 +239,15 @@ TEST_CASE("Particle counts VMD cannot hold are rejected when the file is opened"
         }
     }
 
+TEST_CASE("A file name longer than VMD's message buffer is reported safely", "[open][malformed]")
+    {
+    // The error message names the file, and vmdcon_printf formats into a 4096-byte buffer. A plain
+    // build passes either way: only a -DGSDVMD_SANITIZE=ON build sees the overflow.
+    GSDPlugin p;
+    OpenFile f(p(), std::string(5000, 'x') + ".gsd");
+    CHECK_FALSE(f.is_open());
+    }
+
 TEST_CASE("A file whose index is at an odd offset is read", "[open][valid]")
     {
     // GSD 4.2 moved a growing index to wherever the file ended, and then read every entry of it

@@ -15,6 +15,13 @@
 #define _USE_MATH_DEFINES
 #include <math.h>
 
+//! Format for file names in messages
+/*!
+ * vmdcon_printf formats into a buffer of MOLFILE_BIGBUFSIZ bytes without checking the length, so
+ * file names, the only text in our messages that does not come from the plugin, are truncated.
+ */
+#define FILENAME_FORMAT "%.1024s"
+
 //! Safely multiply a 2d array size accounting for overflow.
 /*!
  * \param N First array dimension
@@ -592,29 +599,38 @@ static void* open_gsd_read(const char* filename, const char* filetype, int* nato
     int retval = gsd_open(gsd->handle, filename, GSD_OPEN_READONLY);
     if (retval == GSD_ERROR_IO)
         {
-        vmdcon_printf(VMDCON_ERROR, "gsdplugin) '%s': %s\n", filename, strerror(errno));
+        vmdcon_printf(VMDCON_ERROR,
+                      "gsdplugin) '" FILENAME_FORMAT "': %s\n",
+                      filename,
+                      strerror(errno));
         }
     else if (retval == GSD_ERROR_NOT_A_GSD_FILE)
         {
-        vmdcon_printf(VMDCON_ERROR, "gsdplugin) '%s' is not a valid GSD file\n", filename);
+        vmdcon_printf(VMDCON_ERROR,
+                      "gsdplugin) '" FILENAME_FORMAT "' is not a valid GSD file\n",
+                      filename);
         }
     else if (retval == GSD_ERROR_INVALID_GSD_FILE_VERSION)
         {
-        vmdcon_printf(VMDCON_ERROR, "gsdplugin) Invalid GSD file version in '%s'\n", filename);
+        vmdcon_printf(VMDCON_ERROR,
+                      "gsdplugin) Invalid GSD file version in '" FILENAME_FORMAT "'\n",
+                      filename);
         }
     else if (retval == GSD_ERROR_FILE_CORRUPT)
         {
-        vmdcon_printf(VMDCON_ERROR, "gsdplugin) Corrupt GSD file '%s'\n", filename);
+        vmdcon_printf(VMDCON_ERROR,
+                      "gsdplugin) Corrupt GSD file '" FILENAME_FORMAT "'\n",
+                      filename);
         }
     else if (retval == GSD_ERROR_MEMORY_ALLOCATION_FAILED)
         {
         vmdcon_printf(VMDCON_ERROR,
-                      "gsdplugin) Unable to allocate memory opening '%s'\n",
+                      "gsdplugin) Unable to allocate memory opening '" FILENAME_FORMAT "'\n",
                       filename);
         }
     else if (retval != GSD_SUCCESS)
         {
-        vmdcon_printf(VMDCON_ERROR, "gsdplugin) Error opening '%s'\n", filename);
+        vmdcon_printf(VMDCON_ERROR, "gsdplugin) Error opening '" FILENAME_FORMAT "'\n", filename);
         }
     // safe free and return in all cases of error
     if (retval != GSD_SUCCESS)
@@ -628,7 +644,7 @@ static void* open_gsd_read(const char* filename, const char* filetype, int* nato
     if (strcmp(gsd->handle->header.schema, "hoomd") != 0)
         {
         vmdcon_printf(VMDCON_ERROR,
-                      "gsdplugin) Invalid schema in '%s', expecting 'hoomd'\n",
+                      "gsdplugin) Invalid schema in '" FILENAME_FORMAT "', expecting 'hoomd'\n",
                       filename);
         free_gsd_trajectory(gsd);
         return NULL;
@@ -636,7 +652,8 @@ static void* open_gsd_read(const char* filename, const char* filetype, int* nato
     if (gsd->handle->header.schema_version >= gsd_make_version(3, 0))
         {
         vmdcon_printf(VMDCON_ERROR,
-                      "gsdplugin) Invalid schema version in '%s', expecting >=1, <3\n",
+                      "gsdplugin) Invalid schema version in '" FILENAME_FORMAT
+                      "', expecting >=1, <3\n",
                       filename);
         free_gsd_trajectory(gsd);
         return NULL;
@@ -647,7 +664,7 @@ static void* open_gsd_read(const char* filename, const char* filetype, int* nato
     if (numframes == 0)
         {
         vmdcon_printf(VMDCON_ERROR,
-                      "gsdplugin) GSD file '%s' does not contain any frames\n",
+                      "gsdplugin) GSD file '" FILENAME_FORMAT "' does not contain any frames\n",
                       filename);
         free_gsd_trajectory(gsd);
         return NULL;
@@ -655,7 +672,7 @@ static void* open_gsd_read(const char* filename, const char* filetype, int* nato
     if (numframes > INT_MAX)
         {
         vmdcon_printf(VMDCON_ERROR,
-                      "gsdplugin) GSD file '%s' has too many frames for VMD\n",
+                      "gsdplugin) GSD file '" FILENAME_FORMAT "' has too many frames for VMD\n",
                       filename);
         free_gsd_trajectory(gsd);
         return NULL;
@@ -668,7 +685,7 @@ static void* open_gsd_read(const char* filename, const char* filetype, int* nato
     if (retval != GSD_SUCCESS && retval != 1)
         {
         vmdcon_printf(VMDCON_ERROR,
-                      "gsdplugin) Cannot read the number of particles in '%s'\n",
+                      "gsdplugin) Cannot read the number of particles in '" FILENAME_FORMAT "'\n",
                       filename);
         free_gsd_trajectory(gsd);
         return NULL;
@@ -676,7 +693,7 @@ static void* open_gsd_read(const char* filename, const char* filetype, int* nato
     if (N == 0)
         {
         vmdcon_printf(VMDCON_ERROR,
-                      "gsdplugin) No particles found in first frame of '%s'\n",
+                      "gsdplugin) No particles found in first frame of '" FILENAME_FORMAT "'\n",
                       filename);
         free_gsd_trajectory(gsd);
         return NULL;
@@ -684,7 +701,7 @@ static void* open_gsd_read(const char* filename, const char* filetype, int* nato
     if (N > INT_MAX)
         {
         vmdcon_printf(VMDCON_ERROR,
-                      "gsdplugin) '%s' has %u particles, more than VMD can hold\n",
+                      "gsdplugin) '" FILENAME_FORMAT "' has %u particles, more than VMD can hold\n",
                       filename,
                       (unsigned int)N);
         free_gsd_trajectory(gsd);
@@ -1066,6 +1083,20 @@ static int read_gsd_timestep_metadata(void* mydata, molfile_timestep_metadata_t*
     return MOLFILE_SUCCESS;
     }
 
+//! Angle in degrees from its cosine
+/*!
+ * The cosine is clamped to [-1, 1], which rounding can leave it just outside when box vectors are
+ * nearly parallel, so that acos does not return NaN.
+ */
+static float angle_from_cosine(double cosine)
+    {
+    if (cosine > 1.0)
+        cosine = 1.0;
+    else if (cosine < -1.0)
+        cosine = -1.0;
+    return (float)(acos(cosine) * (180. / M_PI));
+    }
+
 //! Reads the current frame of the GSD trajectory into a VMD timestep
 /*!
  * \param gsd GSD trajectory
@@ -1176,13 +1207,9 @@ static int read_gsd_frame(gsd_trajectory_t* gsd,
         ts->C = (float)(norm2 * box[2]);
 
         // need to resolve the tilt factors into angles
-        const double cos_gamma = xy / norm1;
-        const double cos_beta = xz / norm2;
-        const double cos_alpha = (xy * xz + yz) / (norm1 * norm2);
-
-        ts->alpha = (float)(acos(cos_alpha) * (180. / M_PI));
-        ts->beta = (float)(acos(cos_beta) * (180. / M_PI));
-        ts->gamma = (float)(acos(cos_gamma) * (180. / M_PI));
+        ts->alpha = angle_from_cosine((xy * xz + yz) / (norm1 * norm2));
+        ts->beta = angle_from_cosine(xz / norm2);
+        ts->gamma = angle_from_cosine(xy / norm1);
         }
     else // orthorhombic
         {

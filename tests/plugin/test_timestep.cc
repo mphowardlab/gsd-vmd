@@ -12,6 +12,7 @@
 #include "molfile_plugin.h"
 #include "paths.h"
 
+#include <cmath>
 #include <string>
 #include <vector>
 
@@ -126,6 +127,23 @@ TEST_CASE("Triclinic box is converted to lattice lengths and angles", "[timestep
     CHECK(ts.alpha == Approx(70.3324174));
     CHECK(ts.beta == Approx(79.1554999));
     CHECK(ts.gamma == Approx(63.4349488));
+    }
+
+TEST_CASE("Nearly parallel box vectors give an angle of zero rather than NaN", "[timestep][valid]")
+    {
+    // tilt factors so large that rounding puts cos(alpha) just above 1
+    const float box[6] = {10, 10, 10, -67170112.0f, -92302384.0f, 0.5302836298942566f};
+    GSDPlugin p;
+    OpenFile f(p(), one_frame_in("timestep_extreme_tilt", box));
+    REQUIRE(f.is_open());
+    REQUIRE(f.read_structure() == MOLFILE_SUCCESS);
+
+    molfile_timestep_t ts;
+    REQUIRE(f.read_frame(ts) == MOLFILE_SUCCESS);
+    CHECK(std::isfinite(ts.alpha));
+    CHECK(std::isfinite(ts.beta));
+    CHECK(std::isfinite(ts.gamma));
+    CHECK(ts.alpha < 0.01f);
     }
 
 TEST_CASE("Frames in 64-bit floating point are read", "[timestep][valid]")
