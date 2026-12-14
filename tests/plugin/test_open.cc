@@ -103,10 +103,9 @@ TEST_CASE("Files GSD cannot open are rejected", "[open][malformed]")
         }
     }
 
-// GSD 4.2's gsd_open does not free its name maps when it finds a file corrupt, so these files leak
-// about 1.4 MB each. ctest runs this case as its own entry, gsdplugin-gsd-open-leaks, with
-// LeakSanitizer off; the main entry keeps it on for everything else.
-TEST_CASE("Corrupt GSD files are rejected", "[open][malformed][gsd-open-leaks]")
+// GSD 4.2's gsd_open did not free its name maps when it found a file corrupt, so each of these
+// files leaked about 1.4 MB, which LeakSanitizer reports.
+TEST_CASE("Corrupt GSD files are rejected", "[open][malformed]")
     {
     GSDPlugin p;
 

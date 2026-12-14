@@ -35,11 +35,8 @@ add_executable(test_gsdplugin
                plugin/test_bonds.cc
                plugin/test_timestep.cc)
 target_link_libraries(test_gsdplugin gsdplugin gsdplugin_loader gsd_writer catch)
-# Every test but the hidden ones and the corrupt files GSD leaks memory on (see test_open.cc),
-# which run in their own entry with LeakSanitizer off.
-add_test(NAME gsdplugin COMMAND test_gsdplugin "~[.]~[gsd-open-leaks]")
-add_test(NAME gsdplugin-gsd-open-leaks COMMAND test_gsdplugin "[gsd-open-leaks]")
-set_tests_properties(gsdplugin-gsd-open-leaks PROPERTIES ENVIRONMENT "ASAN_OPTIONS=detect_leaks=0")
+# every test but the hidden ones
+add_test(NAME gsdplugin COMMAND test_gsdplugin "~[.]")
 
 # A file the GSD library rejects must have its descriptor closed once. close_logger counts closes
 # of descriptors that are not open; it is preloaded for this test only.

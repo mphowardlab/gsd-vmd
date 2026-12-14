@@ -1711,6 +1711,14 @@ int gsd_open(struct gsd_handle* handle, const char* fname, const enum gsd_open_f
     int retval = gsd_initialize_handle(handle);
     if (retval != 0)
         {
+        // gsd-vmd: free what gsd_initialize_handle allocated before it failed; the handle was
+        // zeroed above, and each of these ignores a buffer that was never allocated
+        gsd_index_buffer_free(&handle->file_index);
+        gsd_index_buffer_free(&handle->buffer_index);
+        gsd_byte_buffer_free(&handle->write_buffer);
+        gsd_name_id_map_free(&handle->name_map);
+        gsd_byte_buffer_free(&handle->frame_names.data);
+        gsd_byte_buffer_free(&handle->file_names.data);
         if (handle->fd != -1)
             {
             close(handle->fd);
