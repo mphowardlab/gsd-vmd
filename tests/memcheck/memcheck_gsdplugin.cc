@@ -4,6 +4,7 @@
 
 #include "GSDPlugin.h"
 #include "molfile_plugin.h"
+#include "paths.h"
 
 int main(int argc, char* argv[])
     {
@@ -13,7 +14,7 @@ int main(int argc, char* argv[])
         return 1;
 
     int natoms = 0;
-    void* v = plugin->open_file_read("test.gsd", "gsd", &natoms);
+    void* v = plugin->open_file_read(data_path("test.gsd").c_str(), "gsd", &natoms);
     if (!v)
         return 1;
 

@@ -30,14 +30,22 @@ is added to your VMD search path, which is a tricky endeavour and not
 recommended. To uninstall the library, simply remove `gsdplugin.so` from the
 installation location.
 
-To test your build (on Linux), run
+To test your build, configure it with `-DBUILD_TESTING=ON` and run
 
 ```bash
-make test
+ctest --output-on-failure
 ```
 
 out of your build directory. If you have valgrind installed, a memcheck
-will also be run to detect memory leaks. You can also try running an example
+will also be run to detect memory leaks. To also catch reads and writes
+outside the plugin's buffers, configure a separate build with
+`-DGSDVMD_SANITIZE=ON`, which enables AddressSanitizer and
+UndefinedBehaviorSanitizer.
+
+The tests are in `tests/plugin`, one file for each part of the plugin (opening
+files, structure, bonds, frames). Each test writes the GSD file it reads, so the
+file's contents are next to the expectations about them. Tags select a subset,
+for example `tests/test_gsdplugin "[malformed]"`. You can also try running an example
 visualization from the `examples` directory
 
 ```bash

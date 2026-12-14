@@ -1,0 +1,105 @@
+// Copyright (c) 2017-2020, Michael P. Howard
+// Copyright (c) 2021-2026, Auburn University
+// Part of gsd-vmd, released under the BSD 3-Clause License.
+
+// read_bonds: the bond count, the bond list, and the bond type names.
+
+#include "GSDPlugin.h"
+#include "GsdWriter.h"
+#include "OpenFile.h"
+#include "catch.hpp"
+#include "molfile_plugin.h"
+#include "paths.h"
+
+#include <string>
+#include <vector>
+
+TEST_CASE("A HOOMD-written file has the expected bond", "[bonds][valid]")
+    {
+    GSDPlugin p;
+    molfile_plugin_t* plugin = p();
+    REQUIRE(plugin);
+
+    int natoms = 0;
+    void* v = plugin->open_file_read(data_path("test.gsd").c_str(), "gsd", &natoms);
+    REQUIRE(v != NULL);
+    REQUIRE(natoms == 2);
+
+    int nbonds, nbondtypes;
+    int *from, *to, *bondtype;
+    float* bondorder;
+    char** bondtypename;
+    int retval = plugin->read_bonds(v,
+                                    &nbonds,
+                                    &from,
+                                    &to,
+                                    &bondorder,
+                                    &bondtype,
+                                    &nbondtypes,
+                                    &bondtypename);
+    REQUIRE(retval == MOLFILE_SUCCESS);
+
+    // bondorder is not supplied
+    REQUIRE(bondorder == NULL);
+
+    // bond from 0->1, which is 1-indexed in vmd
+    REQUIRE(nbonds == 1);
+    CHECK(from[0] == 1);
+    CHECK(to[0] == 2);
+
+    // only one bond type
+    REQUIRE(nbondtypes == 1);
+    CHECK(std::string(bondtypename[0]) == "C");
+
+    plugin->close_file_read(v);
+    }
+
+TEST_CASE("Bonds stored as signed integers are accepted", "[bonds][valid]")
+    {
+    // gsd.hoomd writes bond type names as int8 and the count and members as int32
+    const float box[6] = {10, 10, 10, 0, 0, 0};
+    const int32_t N = 3, nbonds = 2;
+    const float position[9] = {0, 0, 0, 1, 0, 0, 2, 0, 0};
+    const int8_t bond_types[2 * 3] = {'A', 'B', 0, 'B', 'B', 0};
+    const int32_t group[4] = {0, 1, 1, 2};
+    GsdWriter w("bonds_signed_types");
+    w.chunk("configuration/box", 6, 1, box);
+    w.chunk("particles/N", 1, 1, &N);
+    w.chunk("particles/position", 3, 3, position);
+    w.chunk("bonds/N", 1, 1, &nbonds);
+    w.chunk("bonds/types", 2, 3, bond_types);
+    w.chunk("bonds/group", 2, 2, group);
+    w.end_frame();
+
+    GSDPlugin p;
+    OpenFile f(p(), w.close());
+    REQUIRE(f.is_open());
+    REQUIRE(f.read_structure() == MOLFILE_SUCCESS);
+
+    std::vector<int> from, to;
+    std::vector<std::string> names;
+    REQUIRE(f.read_bonds(from, to, names) == MOLFILE_SUCCESS);
+    REQUIRE(from.size() == 2);
+    CHECK(from[0] == 1);
+    CHECK(to[0] == 2);
+    CHECK(from[1] == 2);
+    CHECK(to[1] == 3);
+    REQUIRE(names.size() == 2);
+    CHECK(names[0] == "AB");
+    CHECK(names[1] == "BB");
+    }
+
+TEST_CASE("A bond count without a bond list is an error", "[bonds][malformed]")
+    {
+    const uint32_t nbonds = 1;
+    GsdWriter w("bonds_no_group");
+    write_two_particles(w);
+    w.chunk("bonds/N", 1, 1, &nbonds);
+    w.end_frame();
+
+    GSDPlugin p;
+    OpenFile f(p(), w.close());
+    REQUIRE(f.is_open());
+    REQUIRE(f.read_structure() == MOLFILE_SUCCESS);
+    CHECK(f.read_bonds() == MOLFILE_ERROR);
+    }

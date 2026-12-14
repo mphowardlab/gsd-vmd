@@ -1,0 +1,169 @@
+// Copyright (c) 2017-2020, Michael P. Howard
+// Copyright (c) 2021-2026, Auburn University
+// Part of gsd-vmd, released under the BSD 3-Clause License.
+
+// open_file_read: which files are accepted, and how the particle count is reported.
+
+#include "GSDPlugin.h"
+#include "GsdWriter.h"
+#include "OpenFile.h"
+#include "catch.hpp"
+#include "molfile_plugin.h"
+#include "paths.h"
+
+#include <cstddef>
+#include <fstream>
+#include <stdexcept>
+#include <string>
+
+namespace
+    {
+//! Replace \a n bytes of the file at \a path, starting at \a offset
+void overwrite(const std::string& path, uint64_t offset, const void* bytes, size_t n)
+    {
+    std::fstream file(path.c_str(), std::ios::in | std::ios::out | std::ios::binary);
+    file.seekp(static_cast<std::streamoff>(offset));
+    file.write(static_cast<const char*>(bytes), static_cast<std::streamsize>(n));
+    if (!file)
+        throw std::runtime_error("cannot patch " + path);
+    }
+
+//! Read the header of the GSD file at \a path
+gsd_header read_header(const std::string& path)
+    {
+    gsd_header header;
+    std::ifstream file(path.c_str(), std::ios::binary);
+    file.read(reinterpret_cast<char*>(&header), sizeof(header));
+    if (!file)
+        throw std::runtime_error("cannot read the header of " + path);
+    return header;
+    }
+
+//! Copy the first \a n bytes of \a source to scratch_path(\a name), or all of it if \a n is 0
+std::string copy_of(const std::string& source, const std::string& name, size_t n = 0)
+    {
+    std::ifstream in(source.c_str(), std::ios::binary);
+    if (!in)
+        throw std::runtime_error("cannot open " + source);
+    std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (bytes.empty() || bytes.size() < n)
+        throw std::runtime_error(source + " is shorter than expected");
+    if (n > 0)
+        bytes.resize(n);
+    const std::string path = scratch_path(name);
+    std::ofstream out(path.c_str(), std::ios::binary | std::ios::trunc);
+    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    if (!out)
+        throw std::runtime_error("cannot write " + path);
+    return path;
+    }
+
+//! Write a valid file of one frame with two particles
+std::string
+two_particles(const std::string& name, const char* schema = "hoomd", unsigned int schema_major = 1)
+    {
+    GsdWriter w(name, schema, schema_major);
+    write_two_particles(w);
+    w.end_frame();
+    return w.close();
+    }
+
+//! Write a valid file, then point its first index entry past the end of the file
+std::string with_corrupt_index(const std::string& name)
+    {
+    const std::string path = two_particles(name);
+    const gsd_header header = read_header(path);
+    std::ifstream in(path.c_str(), std::ios::binary | std::ios::ate);
+    const int64_t past_end = static_cast<int64_t>(in.tellg()) + 4096;
+    overwrite(path,
+              header.index_location + offsetof(gsd_index_entry, location),
+              &past_end,
+              sizeof(past_end));
+    return path;
+    }
+    } // namespace
+
+TEST_CASE("Files GSD cannot open are rejected", "[open][malformed]")
+    {
+    GSDPlugin p;
+
+    SECTION("not a GSD file")
+        {
+        const std::string path = scratch_path("open_not_gsd.gsd");
+        std::ofstream(path.c_str()) << "particles: 2\n";
+        OpenFile f(p(), path);
+        CHECK_FALSE(f.is_open());
+        }
+
+    SECTION("truncated")
+        {
+        OpenFile f(p(), copy_of(data_path("test.gsd"), "open_truncated.gsd", 300));
+        CHECK_FALSE(f.is_open());
+        }
+    }
+
+// GSD 4.2's gsd_open does not free its name maps when it finds a file corrupt, so these files leak
+// about 1.4 MB each. ctest runs this case as its own entry, gsdplugin-gsd-open-leaks, with
+// LeakSanitizer off; the main entry keeps it on for everything else.
+TEST_CASE("Corrupt GSD files are rejected", "[open][malformed][gsd-open-leaks]")
+    {
+    GSDPlugin p;
+
+    SECTION("namelist not NUL-terminated")
+        {
+        const std::string path = two_particles("open_corrupt_namelist");
+        const gsd_header header = read_header(path);
+        const char x = 'x';
+        overwrite(path,
+                  header.namelist_location + GSD_NAME_SIZE * header.namelist_allocated_entries - 1,
+                  &x,
+                  1);
+        OpenFile f(p(), path);
+        CHECK_FALSE(f.is_open());
+        }
+
+    SECTION("index entry past the end")
+        {
+        OpenFile f(p(), with_corrupt_index("open_corrupt_index"));
+        CHECK_FALSE(f.is_open());
+        }
+    }
+
+TEST_CASE("Only the HOOMD schema before version 3 is read", "[open][malformed]")
+    {
+    GSDPlugin p;
+
+    SECTION("other schema")
+        {
+        OpenFile f(p(), two_particles("open_other_schema", "other"));
+        CHECK_FALSE(f.is_open());
+        }
+
+    SECTION("schema 3.0")
+        {
+        OpenFile f(p(), two_particles("open_schema_3", "hoomd", 3));
+        CHECK_FALSE(f.is_open());
+        }
+    }
+
+TEST_CASE("A file without frames or particles is rejected", "[open][malformed]")
+    {
+    GSDPlugin p;
+
+    SECTION("no frames")
+        {
+        GsdWriter w("open_no_frames");
+        OpenFile f(p(), w.close());
+        CHECK_FALSE(f.is_open());
+        }
+
+    SECTION("a frame with a box but no particles")
+        {
+        const float box[6] = {10, 10, 10, 0, 0, 0};
+        GsdWriter w("open_no_particles");
+        w.chunk("configuration/box", 6, 1, box);
+        w.end_frame();
+        OpenFile f(p(), w.close());
+        CHECK_FALSE(f.is_open());
+        }
+    }

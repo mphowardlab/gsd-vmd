@@ -1,0 +1,190 @@
+// Copyright (c) 2017-2020, Michael P. Howard
+// Copyright (c) 2021-2026, Auburn University
+// Part of gsd-vmd, released under the BSD 3-Clause License.
+
+// read_next_timestep and read_timestep_metadata: box, positions, velocities and step.
+
+#include "GSDPlugin.h"
+#include "GsdWriter.h"
+#include "OpenFile.h"
+#include "catch.hpp"
+#include "molfile_plugin.h"
+#include "paths.h"
+
+#include <string>
+#include <vector>
+
+namespace
+    {
+//! Write one frame of two particles in a box with edge lengths and tilt factors \a box
+std::string one_frame_in(const std::string& name, const float* box)
+    {
+    const uint32_t N = 2;
+    const float position[6] = {1, 2, 3, 4, 5, 6};
+    GsdWriter w(name);
+    w.chunk("configuration/box", 6, 1, box);
+    w.chunk("particles/N", 1, 1, &N);
+    w.chunk("particles/position", 2, 3, position);
+    w.end_frame();
+    return w.close();
+    }
+    } // namespace
+
+TEST_CASE("A HOOMD-written file has the expected frame", "[timestep][valid]")
+    {
+    GSDPlugin p;
+    molfile_plugin_t* plugin = p();
+    REQUIRE(plugin);
+
+    int natoms = 0;
+    void* v = plugin->open_file_read(data_path("test.gsd").c_str(), "gsd", &natoms);
+    REQUIRE(v != NULL);
+    REQUIRE(natoms == 2);
+
+    SECTION("metadata")
+        {
+        molfile_timestep_metadata_t* meta = new molfile_timestep_metadata_t;
+
+        // no more REQUIRE until meta is freed
+        int retval = plugin->read_timestep_metadata(v, meta);
+        CHECK(retval == MOLFILE_SUCCESS);
+        CHECK(meta->count == 1);
+        CHECK(meta->has_velocities);
+
+        delete meta;
+        }
+
+    SECTION("timestep")
+        {
+        molfile_timestep_t* ts = new molfile_timestep_t;
+        ts->coords = new float[natoms * 3];
+        ts->velocities = new float[natoms * 3];
+
+        // no more REQUIRE until memory is freed
+        int retval = plugin->read_next_timestep(v, natoms, ts);
+        CHECK(retval == MOLFILE_SUCCESS);
+
+        // check timestep
+        CHECK(ts->physical_time == Approx(0.));
+
+        // check simulation box
+        CHECK(ts->A == Approx(20.0));
+        CHECK(ts->B == Approx(20.0));
+        CHECK(ts->C == Approx(20.0));
+        CHECK(ts->alpha == Approx(90.0));
+        CHECK(ts->beta == Approx(90.0));
+        CHECK(ts->gamma == Approx(90.0));
+
+        // check positions
+        // particle 1: x, y, z
+        CHECK(ts->coords[0] == Approx(1.));
+        CHECK(ts->coords[1] == Approx(2.));
+        CHECK(ts->coords[2] == Approx(3.));
+        // particle 2: x, y, z
+        CHECK(ts->coords[3] == Approx(4.));
+        CHECK(ts->coords[4] == Approx(5.));
+        CHECK(ts->coords[5] == Approx(6.));
+
+        // check velocities
+        // particle 1: x, y, z
+        CHECK(ts->velocities[0] == Approx(-1.));
+        CHECK(ts->velocities[1] == Approx(-2.));
+        CHECK(ts->velocities[2] == Approx(-3.));
+        // particle 2: x, y, z
+        CHECK(ts->velocities[3] == Approx(-4.));
+        CHECK(ts->velocities[4] == Approx(-5.));
+        CHECK(ts->velocities[5] == Approx(-6.));
+
+        // passing a null pointer should return success, but we've also reached EOF
+        // so it should just return as such
+        retval = plugin->read_next_timestep(v, natoms, NULL);
+        CHECK(retval == MOLFILE_EOF);
+
+        delete[] ts->coords;
+        delete[] ts->velocities;
+        delete ts;
+        }
+
+    plugin->close_file_read(v);
+    }
+
+TEST_CASE("Triclinic box is converted to lattice lengths and angles", "[timestep][valid]")
+    {
+    const float box[6] = {10, 8, 6, 0.5f, 0.2f, 0.3f};
+    GSDPlugin p;
+    OpenFile f(p(), one_frame_in("timestep_triclinic", box));
+    REQUIRE(f.is_open());
+    REQUIRE(f.read_structure() == MOLFILE_SUCCESS);
+
+    // expected values computed from the box vectors (10,0,0), (4,8,0), (1.2,1.8,6)
+    molfile_timestep_t ts;
+    REQUIRE(f.read_frame(ts) == MOLFILE_SUCCESS);
+    CHECK(ts.A == Approx(10.0));
+    CHECK(ts.B == Approx(8.94427191));
+    CHECK(ts.C == Approx(6.37808749));
+    CHECK(ts.alpha == Approx(70.3324174));
+    CHECK(ts.beta == Approx(79.1554999));
+    CHECK(ts.gamma == Approx(63.4349488));
+    }
+
+TEST_CASE("Frames in 64-bit floating point are read", "[timestep][valid]")
+    {
+    // HOOMD schema 2: frame 1 has its own step, box and positions, but no velocities
+    const double box0[6] = {10, 10, 10, 0, 0, 0};
+    const double box1[6] = {12, 12, 12, 0, 0, 0};
+    const double position0[6] = {1, 2, 3, 4, 5, 6};
+    const double position1[6] = {1.5, 2.5, 3.5, 4.5, 5.5, 6.5};
+    const double velocity[6] = {-1, -2, -3, -4, -5, -6};
+    const uint32_t N = 2;
+    const uint64_t step0 = 0, step1 = 100;
+    GsdWriter w("timestep_double", "hoomd", 2);
+    w.chunk("configuration/step", 1, 1, &step0);
+    w.chunk("configuration/box", 6, 1, box0);
+    w.chunk("particles/N", 1, 1, &N);
+    w.chunk("particles/position", 2, 3, position0);
+    w.chunk("particles/velocity", 2, 3, velocity);
+    w.end_frame();
+    w.chunk("configuration/step", 1, 1, &step1);
+    w.chunk("configuration/box", 6, 1, box1);
+    w.chunk("particles/position", 2, 3, position1);
+    w.end_frame();
+
+    GSDPlugin p;
+    OpenFile f(p(), w.close());
+    REQUIRE(f.is_open());
+    REQUIRE(f.read_structure() == MOLFILE_SUCCESS);
+
+    molfile_timestep_t ts;
+    std::vector<float> coords, velocities;
+    REQUIRE(f.read_frame(ts, coords, velocities, true) == MOLFILE_SUCCESS);
+    CHECK(ts.A == Approx(10.0));
+    CHECK(coords[0] == Approx(1.0));
+    CHECK(coords[5] == Approx(6.0));
+    CHECK(velocities[0] == Approx(-1.0));
+    CHECK(velocities[5] == Approx(-6.0));
+
+    // frame 1 has no velocities of its own, so frame 0's are used
+    REQUIRE(f.read_frame(ts, coords, velocities, true) == MOLFILE_SUCCESS);
+    CHECK(ts.physical_time == Approx(100.0));
+    CHECK(ts.A == Approx(12.0));
+    CHECK(coords[0] == Approx(1.5));
+    CHECK(coords[5] == Approx(6.5));
+    CHECK(velocities[0] == Approx(-1.0));
+    CHECK(velocities[5] == Approx(-6.0));
+    }
+
+TEST_CASE("A file without velocities reports none", "[timestep][valid]")
+    {
+    GsdWriter w("timestep_no_velocity");
+    write_two_particles(w);
+    w.end_frame();
+
+    GSDPlugin p;
+    OpenFile f(p(), w.close());
+    REQUIRE(f.is_open());
+
+    molfile_timestep_metadata_t meta;
+    REQUIRE(f.read_metadata(meta) == MOLFILE_SUCCESS);
+    CHECK(meta.count == 1);
+    CHECK(meta.has_velocities == 0);
+    }

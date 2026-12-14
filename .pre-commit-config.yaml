@@ -4,7 +4,7 @@ ci:
 exclude: |
   (?x)^(
     gsd.(?:c|h)|
-    tests/catch.(?:cc|hpp)|
+    tests/framework/catch.(?:cc|hpp)|
   )$
 
 repos:
