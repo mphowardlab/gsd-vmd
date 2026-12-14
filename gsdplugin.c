@@ -335,6 +335,42 @@ static bool chunk_type_is(uint8_t type, chunk_kind_t kind)
     return false;
     }
 
+//! Check that a chunk's data lies inside the file, before anything is allocated for it
+/*!
+ * \param handle Pointer to the GSD file handle
+ * \param entry The chunk's index entry
+ * \param name Name of the chunk, for the message
+ * \param frame Frame index, for the message
+ *
+ * \returns GSD_SUCCESS, or GSD_ERROR_FILE_CORRUPT if the chunk runs past the end of the file.
+ *
+ * gsd_read_chunk checks this as well, but only after the caller has allocated what the index entry
+ * claims, which a small malformed file can make arbitrarily large.
+ */
+static int check_chunk_fits(gsd_handle_t* handle,
+                            const struct gsd_index_entry* entry,
+                            const char* name,
+                            uint64_t frame)
+    {
+    const uint64_t file_size = handle->file_size > 0 ? (uint64_t)handle->file_size : 0;
+    size_t size = 0;
+    if (entry->location < 0 || (uint64_t)entry->location > file_size
+        || safe_multiply_size(entry->N,
+                              entry->M,
+                              gsd_sizeof_type((enum gsd_type)entry->type),
+                              &size)
+               != 0
+        || size > file_size - (uint64_t)entry->location)
+        {
+        vmdcon_printf(VMDCON_ERROR,
+                      "gsdplugin) Chunk '%s' in frame %llu runs past the end of the file.\n",
+                      name,
+                      (unsigned long long)frame);
+        return GSD_ERROR_FILE_CORRUPT;
+        }
+    return GSD_SUCCESS;
+    }
+
 //! Find a chunk in the GSD file and check its shape and element type
 /*!
  * \param handle Pointer to the GSD file handle
@@ -346,7 +382,7 @@ static bool chunk_type_is(uint8_t type, chunk_kind_t kind)
  * \param entry The chunk's index entry (output, may be NULL)
  *
  * \returns GSD_SUCCESS if the chunk is valid, 1 if it is missing, and GSD_ERROR_FILE_CORRUPT if
- *          it has the wrong shape or element type.
+ *          it has the wrong shape or element type, or runs past the end of the file.
  */
 static int find_chunk(gsd_handle_t* handle,
                       uint64_t frame,
@@ -385,6 +421,10 @@ static int find_chunk(gsd_handle_t* handle,
                       name,
                       (unsigned long long)frame,
                       (unsigned int)found->type);
+        return GSD_ERROR_FILE_CORRUPT;
+        }
+    else if (check_chunk_fits(handle, found, name, frame) != GSD_SUCCESS)
+        {
         return GSD_ERROR_FILE_CORRUPT;
         }
 
@@ -507,6 +547,8 @@ static int read_name_list(gsd_handle_t* handle, const char* name, size_t max_len
         vmdcon_printf(VMDCON_ERROR, "gsdplugin) Chunk '%s' is not a list of names\n", name);
         return GSD_ERROR_FILE_CORRUPT;
         }
+    if (check_chunk_fits(handle, entry, name, 0) != GSD_SUCCESS)
+        return GSD_ERROR_FILE_CORRUPT;
 
     char* data = (char*)safe_malloc(entry->N, entry->M, sizeof(char));
     if (!data)
@@ -584,7 +626,9 @@ static int read_name_list(gsd_handle_t* handle, const char* name, size_t max_len
  * A GSD trajectory is allocated, and a file handle is safely opened. The number
  * of frames and number of particles in the GSD file are read.
  * Although GSD supports changing number of particles, VMD does not, so \a natoms
- * will be set from the value of N stored in frame 0.
+ * will be set from the value of N stored in frame 0. Frame 0 must hold a position
+ * for each particle, because VMD allocates for every particle before it reads anything
+ * else: a count that nothing in the file backs could ask for gigabytes.
  */
 static void* open_gsd_read(const char* filename, const char* filetype, int* natoms)
     {
@@ -707,6 +751,31 @@ static void* open_gsd_read(const char* filename, const char* filetype, int* nato
         free_gsd_trajectory(gsd);
         return NULL;
         }
+
+    // frame 0's positions may be 32-bit or, in HOOMD schema 2, 64-bit floats
+    const struct gsd_index_entry* positions = gsd_find_chunk(gsd->handle, 0, "particles/position");
+    retval = 1;
+    if (positions)
+        {
+        retval = find_chunk(gsd->handle,
+                            0,
+                            "particles/position",
+                            N,
+                            3,
+                            positions->type == GSD_TYPE_DOUBLE ? CHUNK_FLOAT64 : CHUNK_FLOAT32,
+                            NULL);
+        }
+    if (retval != GSD_SUCCESS)
+        {
+        vmdcon_printf(VMDCON_ERROR,
+                      "gsdplugin) '" FILENAME_FORMAT
+                      "' does not hold a position for each of its %u particles in frame 0\n",
+                      filename,
+                      (unsigned int)N);
+        free_gsd_trajectory(gsd);
+        return NULL;
+        }
+
     gsd->natoms = (int)N;
     *natoms = gsd->natoms;
 

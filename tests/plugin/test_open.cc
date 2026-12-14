@@ -248,6 +248,54 @@ TEST_CASE("A file name longer than VMD's message buffer is reported safely", "[o
     CHECK_FALSE(f.is_open());
     }
 
+TEST_CASE("Frame 0 must hold a position for every particle", "[open][malformed]")
+    {
+    // VMD allocates for every particle as soon as the file opens, so a particle count that nothing
+    // in the file backs made a 5 KB file ask for gigabytes
+    const float box[6] = {10, 10, 10, 0, 0, 0};
+    GSDPlugin p;
+
+    SECTION("fewer positions than particles")
+        {
+        const uint32_t N = 1000000;
+        const float position[6] = {1, 2, 3, 4, 5, 6};
+        GsdWriter w("open_count_unbacked");
+        w.chunk("configuration/box", 6, 1, box);
+        w.chunk("particles/N", 1, 1, &N);
+        w.chunk("particles/position", 2, 3, position);
+        w.end_frame();
+
+        OpenFile f(p(), w.close());
+        CHECK_FALSE(f.is_open());
+        }
+
+    SECTION("no positions")
+        {
+        const uint32_t N = 2;
+        GsdWriter w("open_no_positions");
+        w.chunk("configuration/box", 6, 1, box);
+        w.chunk("particles/N", 1, 1, &N);
+        w.end_frame();
+
+        OpenFile f(p(), w.close());
+        CHECK_FALSE(f.is_open());
+        }
+
+    SECTION("positions that are not floating point")
+        {
+        const uint32_t N = 2;
+        const int32_t position[6] = {1, 2, 3, 4, 5, 6};
+        GsdWriter w("open_position_int32");
+        w.chunk("configuration/box", 6, 1, box);
+        w.chunk("particles/N", 1, 1, &N);
+        w.chunk("particles/position", 2, 3, position);
+        w.end_frame();
+
+        OpenFile f(p(), w.close());
+        CHECK_FALSE(f.is_open());
+        }
+    }
+
 TEST_CASE("A file whose index is at an odd offset is read", "[open][valid]")
     {
     // GSD 4.2 moved a growing index to wherever the file ended, and then read every entry of it

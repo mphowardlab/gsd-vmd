@@ -4,6 +4,7 @@
 
 // read_bonds: the bond count, the bond list, and the bond type names.
 
+#include "ConsoleCapture.h"
 #include "GSDPlugin.h"
 #include "GsdWriter.h"
 #include "OpenFile.h"
@@ -178,4 +179,27 @@ TEST_CASE("A bond count without a bond list is an error", "[bonds][malformed]")
     REQUIRE(f.is_open());
     REQUIRE(f.read_structure() == MOLFILE_SUCCESS);
     CHECK(f.read_bonds() == MOLFILE_ERROR);
+    }
+
+TEST_CASE("A bond list that claims more data than the file holds is rejected", "[bonds][malformed]")
+    {
+    // the plugin allocated what the chunk claimed before GSD found that the file is too short
+    const uint32_t nbonds = 1 << 20;
+    const uint32_t group[2] = {0, 1};
+    GsdWriter w("bonds_group_past_end");
+    write_two_particles(w);
+    w.chunk("bonds/group", 1, 2, group);
+    w.chunk("bonds/N", 1, 1, &nbonds);
+    w.end_frame();
+    const std::string path = w.close();
+    claim_rows(path, "bonds/group", nbonds);
+
+    GSDPlugin p;
+    OpenFile f(p(), path);
+    REQUIRE(f.is_open());
+    REQUIRE(f.read_structure() == MOLFILE_SUCCESS);
+    ConsoleCapture console(p());
+    CHECK(f.read_bonds() == MOLFILE_ERROR);
+    CHECK_THAT(console.messages(),
+               Catch::Contains("'bonds/group' in frame 0 runs past the end of the file"));
     }

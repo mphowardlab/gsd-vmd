@@ -7,6 +7,7 @@
 // Some malformed files overflowed a heap buffer before they were rejected. Build with
 // -DGSDVMD_SANITIZE=ON to also catch reads and writes outside the plugin's buffers.
 
+#include "ConsoleCapture.h"
 #include "GSDPlugin.h"
 #include "GsdWriter.h"
 #include "OpenFile.h"
@@ -253,4 +254,27 @@ TEST_CASE("Without type ids every particle has the first type", "[structure][val
     REQUIRE(f.read_structure(atoms) == MOLFILE_SUCCESS);
     CHECK(std::string(atoms[0].type) == "X");
     CHECK(std::string(atoms[1].type) == "X");
+    }
+
+TEST_CASE("Type names that claim more data than the file holds are rejected",
+          "[structure][malformed]")
+    {
+    // the plugin allocated what the chunk claimed before GSD found that the file is too short
+    const uint8_t types[4] = {'A', 0, 'B', 0};
+    const uint32_t typeid_[2] = {0, 1};
+    GsdWriter w("structure_types_past_end");
+    write_two_particles(w);
+    w.chunk("particles/types", 2, 2, types);
+    w.chunk("particles/typeid", 2, 1, typeid_);
+    w.end_frame();
+    const std::string path = w.close();
+    claim_rows(path, "particles/types", 1 << 20);
+
+    GSDPlugin p;
+    OpenFile f(p(), path);
+    REQUIRE(f.is_open());
+    ConsoleCapture console(p());
+    CHECK(f.read_structure() == MOLFILE_ERROR);
+    CHECK_THAT(console.messages(),
+               Catch::Contains("'particles/types' in frame 0 runs past the end of the file"));
     }

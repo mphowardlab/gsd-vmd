@@ -6,6 +6,7 @@
 
 #include "paths.h"
 
+#include <cstddef>
 #include <fstream>
 #include <stdexcept>
 #include <vector>
@@ -71,6 +72,35 @@ void write_two_particles(GsdWriter& writer)
     writer.chunk("configuration/box", 6, 1, box);
     writer.chunk("particles/N", 1, 1, &N);
     writer.chunk("particles/position", 2, 3, position);
+    }
+
+void claim_rows(const std::string& path, const char* name, uint64_t N)
+    {
+    gsd_handle handle;
+    check(gsd_open(&handle, path.c_str(), GSD_OPEN_READONLY), "opening " + path);
+    const gsd_index_entry* entry = gsd_find_chunk(&handle, 0, name);
+    const uint64_t offset = entry ? handle.header.index_location
+                                        + (entry - handle.file_index.data) * sizeof(gsd_index_entry)
+                                        + offsetof(gsd_index_entry, N)
+                                  : 0;
+    check(gsd_close(&handle), "closing " + path);
+    if (!entry)
+        throw std::runtime_error("claim_rows: " + path + " has no chunk " + name);
+
+    std::fstream file(path.c_str(), std::ios::in | std::ios::out | std::ios::binary);
+    file.seekp(static_cast<std::streamoff>(offset));
+    file.write(reinterpret_cast<const char*>(&N), sizeof(N));
+    file.close();
+    if (!file)
+        throw std::runtime_error("claim_rows: cannot patch " + path);
+
+    // gsd_open checks the index entries its binary search visits, which with 5 entries or more
+    // skips entries 1 to 3
+    if (gsd_open(&handle, path.c_str(), GSD_OPEN_READONLY) != GSD_SUCCESS)
+        throw std::runtime_error(std::string("claim_rows: GSD checked the entry of ") + name
+                                 + " when opening " + path
+                                 + "; write it as chunk 1, 2 or 3 of 5 or more");
+    check(gsd_close(&handle), "closing " + path);
     }
 
 uint64_t move_index_to_odd_offset(const std::string& path)

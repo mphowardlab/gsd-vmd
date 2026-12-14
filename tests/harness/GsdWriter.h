@@ -89,6 +89,15 @@ class GsdWriter
  */
 void write_two_particles(GsdWriter& writer);
 
+//! Make frame 0's chunk \a name, in the closed file at \a path, claim \a N rows
+/*!
+ * Only the chunk's index entry changes, so a larger \a N claims more data than the file holds.
+ * GSD checks some index entries when it opens a file: the chunk must be the 2nd, 3rd or 4th one
+ * written, in a file of 5 or more chunks. Throws std::runtime_error if the file or the chunk
+ * cannot be found, or GSD no longer opens the file.
+ */
+void claim_rows(const std::string& path, const char* name, uint64_t N);
+
 //! Move the frame index of the closed file at \a path to the end of the file, one byte past a
 //! multiple of 8
 /*!
