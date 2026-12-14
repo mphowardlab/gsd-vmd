@@ -1134,7 +1134,7 @@ static int read_gsd_timestep(void* mydata, int natoms, molfile_timestep_t* ts)
             if (element_size == 0)
                 {
                 box_frame = 0;
-                read_chunk_element_size(gsd->handle, box_frame, "configuration/box");
+                element_size = read_chunk_element_size(gsd->handle, box_frame, "configuration/box");
                 }
 
             int retval = GSD_ERROR_FILE_CORRUPT;

@@ -173,6 +173,38 @@ TEST_CASE("Frames in 64-bit floating point are read", "[timestep][valid]")
     CHECK(velocities[5] == Approx(-6.0));
     }
 
+TEST_CASE("A box stored only in frame 0 applies to later frames", "[timestep][regression]")
+    {
+    // gsd.hoomd writes a box that does not change only in frame 0; v0.6.0 refused frame 1
+    const float position1[6] = {1.5f, 2.5f, 3.5f, 4.5f, 5.5f, 6.5f};
+    const uint64_t step0 = 0, step1 = 100;
+    GsdWriter w("timestep_static_box");
+    w.chunk("configuration/step", 1, 1, &step0);
+    write_two_particles(w);
+    w.end_frame();
+    w.chunk("configuration/step", 1, 1, &step1);
+    w.chunk("particles/position", 2, 3, position1);
+    w.end_frame();
+
+    GSDPlugin p;
+    OpenFile f(p(), w.close());
+    REQUIRE(f.is_open());
+    REQUIRE(f.read_structure() == MOLFILE_SUCCESS);
+
+    molfile_timestep_t ts;
+    std::vector<float> coords, velocities;
+    REQUIRE(f.read_frame(ts, coords, velocities, false) == MOLFILE_SUCCESS);
+
+    REQUIRE(f.read_frame(ts, coords, velocities, false) == MOLFILE_SUCCESS);
+    CHECK(ts.physical_time == Approx(100.0));
+    CHECK(ts.A == Approx(10.0));
+    CHECK(ts.B == Approx(10.0));
+    CHECK(ts.C == Approx(10.0));
+    CHECK(ts.gamma == Approx(90.0));
+    CHECK(coords[0] == Approx(1.5));
+    CHECK(coords[5] == Approx(6.5));
+    }
+
 TEST_CASE("A file without velocities reports none", "[timestep][valid]")
     {
     GsdWriter w("timestep_no_velocity");
