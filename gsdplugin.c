@@ -1224,10 +1224,14 @@ static int read_gsd_frame(gsd_trajectory_t* gsd,
         return MOLFILE_ERROR;
         }
 
-    // read frame timestep
+    // read frame timestep, defaulting to frame 0, then to the schema's default of zero
     uint64_t timestep = 0;
     retval
         = read_chunk(gsd->handle, &timestep, gsd->frame, "configuration/step", 1, 1, CHUNK_INT64);
+    if (retval == 1)
+        {
+        retval = read_chunk(gsd->handle, &timestep, 0, "configuration/step", 1, 1, CHUNK_INT64);
+        }
     if (retval == GSD_SUCCESS || retval == 1)
         {
         ts->physical_time = (double)timestep;
@@ -1240,7 +1244,8 @@ static int read_gsd_frame(gsd_trajectory_t* gsd,
         return MOLFILE_ERROR;
         }
 
-    // read the box, defaulting to frame 0, and convert tilt factors to angles
+    // read the box, defaulting to frame 0, then to the schema's default, and convert tilt factors
+    // to angles
     float box[6] = {1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f}; // default box specification
     retval = read_float_chunk(gsd->handle,
                               box,
@@ -1261,7 +1266,7 @@ static int read_gsd_frame(gsd_trajectory_t* gsd,
                                   buffer,
                                   buffer_capacity);
         }
-    if (retval != GSD_SUCCESS)
+    if (retval != GSD_SUCCESS && retval != 1)
         {
         vmdcon_printf(VMDCON_ERROR,
                       "gsdplugin) Error reading box from frame %d, aborting.\n",
@@ -1381,8 +1386,10 @@ static int read_gsd_frame(gsd_trajectory_t* gsd,
  *
  * The timestep (integer) is reported as the "physical time" of the current frame.
  * The simulation box is also reported for each frame, and is converted from
- * HOOMD's triclinic tilt factors to the angles required by VMD. Particle positions
- * are read for each frame, and default to frame 0.
+ * HOOMD's triclinic tilt factors to the angles required by VMD. A frame without a
+ * step or a box takes frame 0's, and failing that the schema's default: step 0,
+ * and a cube of edge 1. Particle positions are read for each frame, and default
+ * to frame 0.
  * The velocities are optionally (but in practice basically always) read from the
  * file, and default to frame 0, then to zero.
  *

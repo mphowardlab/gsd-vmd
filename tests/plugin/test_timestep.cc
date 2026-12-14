@@ -242,6 +242,57 @@ TEST_CASE("A box stored only in frame 0 applies to later frames", "[timestep][re
     CHECK(coords[5] == Approx(6.5));
     }
 
+TEST_CASE("A file without a box has the schema's default box", "[timestep][valid]")
+    {
+    // the HOOMD schema's default box is a cube of edge 1
+    const uint32_t N = 2;
+    const float position[6] = {1, 2, 3, 4, 5, 6};
+    GsdWriter w("timestep_no_box");
+    w.chunk("particles/N", 1, 1, &N);
+    w.chunk("particles/position", 2, 3, position);
+    w.end_frame();
+
+    GSDPlugin p;
+    OpenFile f(p(), w.close());
+    REQUIRE(f.is_open());
+    REQUIRE(f.read_structure() == MOLFILE_SUCCESS);
+
+    molfile_timestep_t ts;
+    std::vector<float> coords, velocities;
+    REQUIRE(f.read_frame(ts, coords, velocities, false) == MOLFILE_SUCCESS);
+    CHECK(ts.A == Approx(1.0));
+    CHECK(ts.B == Approx(1.0));
+    CHECK(ts.C == Approx(1.0));
+    CHECK(ts.alpha == Approx(90.0));
+    CHECK(ts.beta == Approx(90.0));
+    CHECK(ts.gamma == Approx(90.0));
+    }
+
+TEST_CASE("A frame without a step has the step of frame 0", "[timestep][valid]")
+    {
+    // gsd.hoomd leaves out a step equal to frame 0's
+    const uint64_t step0 = 500;
+    const float position1[6] = {1.5f, 2.5f, 3.5f, 4.5f, 5.5f, 6.5f};
+    GsdWriter w("timestep_static_step");
+    w.chunk("configuration/step", 1, 1, &step0);
+    write_two_particles(w);
+    w.end_frame();
+    w.chunk("particles/position", 2, 3, position1);
+    w.end_frame();
+
+    GSDPlugin p;
+    OpenFile f(p(), w.close());
+    REQUIRE(f.is_open());
+    REQUIRE(f.read_structure() == MOLFILE_SUCCESS);
+
+    REQUIRE(p()->read_next_timestep(f.handle(), f.natoms(), NULL) == MOLFILE_SUCCESS);
+    molfile_timestep_t ts;
+    std::vector<float> coords, velocities;
+    REQUIRE(f.read_frame(ts, coords, velocities, false) == MOLFILE_SUCCESS);
+    CHECK(ts.physical_time == Approx(500.0));
+    CHECK(coords[0] == Approx(1.5));
+    }
+
 TEST_CASE("Positions that are not floating point are rejected", "[timestep][malformed]")
     {
     // in frame 1: open_file_read already rejects them in frame 0
