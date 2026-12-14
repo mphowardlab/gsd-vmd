@@ -89,4 +89,13 @@ class GsdWriter
  */
 void write_two_particles(GsdWriter& writer);
 
+//! Move the frame index of the closed file at \a path to the end of the file, one byte past a
+//! multiple of 8
+/*!
+ * GSD 4.2 moved a growing index to wherever the file ended, which chunks of odd size leave
+ * unaligned; files it wrote that way are still read. Returns the new location of the index.
+ * Throws std::runtime_error if the file cannot be read or written.
+ */
+uint64_t move_index_to_odd_offset(const std::string& path);
+
 #endif // GSDVMD_TESTS_GSD_WRITER_H_

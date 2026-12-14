@@ -6,7 +6,9 @@
 
 #include "paths.h"
 
+#include <fstream>
 #include <stdexcept>
+#include <vector>
 
 namespace
     {
@@ -69,4 +71,31 @@ void write_two_particles(GsdWriter& writer)
     writer.chunk("configuration/box", 6, 1, box);
     writer.chunk("particles/N", 1, 1, &N);
     writer.chunk("particles/position", 2, 3, position);
+    }
+
+uint64_t move_index_to_odd_offset(const std::string& path)
+    {
+    std::fstream file(path.c_str(), std::ios::in | std::ios::out | std::ios::binary);
+    gsd_header header;
+    file.read(reinterpret_cast<char*>(&header), sizeof(header));
+    std::vector<char> index(header.index_allocated_entries * sizeof(gsd_index_entry));
+    file.seekg(static_cast<std::streamoff>(header.index_location));
+    file.read(&index[0], static_cast<std::streamsize>(index.size()));
+
+    // pad the end of the file to one byte past a multiple of 8, then copy the index there
+    file.seekp(0, std::ios::end);
+    const uint64_t end = static_cast<uint64_t>(file.tellp());
+    const uint64_t location = end + (9 - end % 8) % 8;
+    const std::vector<char> padding(location - end, 0);
+    if (!padding.empty())
+        file.write(&padding[0], static_cast<std::streamsize>(padding.size()));
+    file.write(&index[0], static_cast<std::streamsize>(index.size()));
+
+    header.index_location = location;
+    file.seekp(0);
+    file.write(reinterpret_cast<const char*>(&header), sizeof(header));
+    file.close();
+    if (!file)
+        throw std::runtime_error("move_index_to_odd_offset: cannot move the index of " + path);
+    return location;
     }

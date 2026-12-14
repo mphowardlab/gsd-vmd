@@ -33,7 +33,8 @@ add_executable(test_gsdplugin
                plugin/test_open.cc
                plugin/test_structure.cc
                plugin/test_bonds.cc
-               plugin/test_timestep.cc)
+               plugin/test_timestep.cc
+               gsd/test_gsd.cc)
 target_link_libraries(test_gsdplugin gsdplugin gsdplugin_loader gsd_writer catch)
 # every test but the hidden ones
 add_test(NAME gsdplugin COMMAND test_gsdplugin "~[.]")

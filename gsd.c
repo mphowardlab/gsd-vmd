@@ -634,45 +634,53 @@ inline static int gsd_index_buffer_map(struct gsd_index_buffer* buf, struct gsd_
         }
 
 #if GSD_USE_MMAP
-    // map the index in read only mode
-    size_t index_size = sizeof(struct gsd_index_entry) * handle->header.index_allocated_entries;
-    buf->mapped_data = mmap(NULL,
-                            index_size + handle->header.index_location,
-                            PROT_READ,
-                            MAP_SHARED,
-                            handle->fd,
-                            0);
-
-    if (buf->mapped_data == MAP_FAILED)
+    // gsd-vmd: map the index only where its entries are aligned; earlier versions of GSD moved a
+    // growing index to wherever the file ended, so read such an index into memory instead
+    if (handle->header.index_location % 8 == 0)
         {
-        return GSD_ERROR_IO;
+        // map the index in read only mode
+        size_t index_size = sizeof(struct gsd_index_entry) * handle->header.index_allocated_entries;
+        buf->mapped_data = mmap(NULL,
+                                index_size + handle->header.index_location,
+                                PROT_READ,
+                                MAP_SHARED,
+                                handle->fd,
+                                0);
+
+        if (buf->mapped_data == MAP_FAILED)
+            {
+            return GSD_ERROR_IO;
+            }
+
+        buf->data
+            = (struct gsd_index_entry*)(((char*)buf->mapped_data) + handle->header.index_location);
+
+        buf->mapped_len = index_size + handle->header.index_location;
+        buf->reserved = handle->header.index_allocated_entries;
         }
-
-    buf->data
-        = (struct gsd_index_entry*)(((char*)buf->mapped_data) + handle->header.index_location);
-
-    buf->mapped_len = index_size + handle->header.index_location;
-    buf->reserved = handle->header.index_allocated_entries;
-#else
-    // mmap not supported, read the data from the disk
-    int retval = gsd_index_buffer_allocate(buf, handle->header.index_allocated_entries);
-    if (retval != GSD_SUCCESS)
-        {
-        return retval;
-        }
-
-    ssize_t bytes_read = gsd_io_pread_retry(handle->fd,
-                                            buf->data,
-                                            sizeof(struct gsd_index_entry)
-                                                * handle->header.index_allocated_entries,
-                                            handle->header.index_location);
-
-    if (bytes_read == -1
-        || bytes_read != sizeof(struct gsd_index_entry) * handle->header.index_allocated_entries)
-        {
-        return GSD_ERROR_IO;
-        }
+    else
 #endif
+        {
+        // read the data from the disk
+        int retval = gsd_index_buffer_allocate(buf, handle->header.index_allocated_entries);
+        if (retval != GSD_SUCCESS)
+            {
+            return retval;
+            }
+
+        ssize_t bytes_read = gsd_io_pread_retry(handle->fd,
+                                                buf->data,
+                                                sizeof(struct gsd_index_entry)
+                                                    * handle->header.index_allocated_entries,
+                                                handle->header.index_location);
+
+        if (bytes_read == -1
+            || bytes_read
+                   != sizeof(struct gsd_index_entry) * handle->header.index_allocated_entries)
+            {
+            return GSD_ERROR_IO;
+            }
+        }
 
     // determine the number of index entries in the list
     // file is corrupt if first index entry is invalid
@@ -987,6 +995,14 @@ inline static int gsd_expand_file_index(struct gsd_handle* handle, size_t size_r
 
     int64_t new_index_location = lseek(handle->fd, 0, SEEK_END);
     int64_t old_index_location = handle->header.index_location;
+
+    // gsd-vmd: start the index on an 8-byte boundary, which its entries need to be read in place;
+    // ftruncate below fills the gap with zeros
+    if (new_index_location < 0)
+        {
+        return GSD_ERROR_IO;
+        }
+    new_index_location += (8 - new_index_location % 8) % 8;
 
     // fill the new index space with 0s
     size_t new_index_bytes = size_new * sizeof(struct gsd_index_entry);
@@ -1976,12 +1992,14 @@ int gsd_flush(struct gsd_handle* handle)
             return GSD_ERROR_IO;
             }
 
-#if !GSD_USE_MMAP
-        // add the entries to the file index
-        memcpy(handle->file_index.data + handle->file_index.size,
-               handle->buffer_index.data,
-               sizeof(struct gsd_index_entry) * index_entries_to_write);
-#endif
+        // add the entries to the file index, unless it is mapped from the file and already has them
+        // gsd-vmd: an index at an odd offset is read into memory even where mmap is used
+        if (handle->file_index.mapped_data == NULL)
+            {
+            memcpy(handle->file_index.data + handle->file_index.size,
+                   handle->buffer_index.data,
+                   sizeof(struct gsd_index_entry) * index_entries_to_write);
+            }
 
         // update size of file index
         handle->file_index.size += index_entries_to_write;

@@ -16,6 +16,7 @@
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace
     {
@@ -201,4 +202,32 @@ TEST_CASE("A file without frames or particles is rejected", "[open][malformed]")
         OpenFile f(p(), w.close());
         CHECK_FALSE(f.is_open());
         }
+    }
+
+TEST_CASE("A file whose index is at an odd offset is read", "[open][valid]")
+    {
+    // GSD 4.2 moved a growing index to wherever the file ended, and then read every entry of it
+    // misaligned, which the sanitizer build stops on
+    const uint64_t step1 = 100;
+    const float position1[6] = {1.5f, 2.5f, 3.5f, 4.5f, 5.5f, 6.5f};
+    GsdWriter w("open_index_odd");
+    write_two_particles(w);
+    w.end_frame();
+    w.chunk("configuration/step", 1, 1, &step1);
+    w.chunk("particles/position", 2, 3, position1);
+    w.end_frame();
+    const std::string path = w.close();
+    REQUIRE(move_index_to_odd_offset(path) % 8 == 1);
+
+    GSDPlugin p;
+    OpenFile f(p(), path);
+    REQUIRE(f.is_open());
+    REQUIRE(f.read_structure() == MOLFILE_SUCCESS);
+
+    REQUIRE(p()->read_next_timestep(f.handle(), f.natoms(), NULL) == MOLFILE_SUCCESS);
+    molfile_timestep_t ts;
+    std::vector<float> coords, velocities;
+    REQUIRE(f.read_frame(ts, coords, velocities, false) == MOLFILE_SUCCESS);
+    CHECK(ts.physical_time == Approx(100.0));
+    CHECK(coords[5] == Approx(6.5));
     }
