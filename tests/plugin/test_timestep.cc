@@ -205,6 +205,79 @@ TEST_CASE("A box stored only in frame 0 applies to later frames", "[timestep][re
     CHECK(coords[5] == Approx(6.5));
     }
 
+TEST_CASE("Positions that are not floating point are rejected", "[timestep][malformed]")
+    {
+    // in frame 1: open_file_read already rejects them in frame 0
+    const int32_t position1[6] = {1, 2, 3, 4, 5, 6};
+    GsdWriter w("timestep_position_int32");
+    write_two_particles(w);
+    w.end_frame();
+    w.chunk("particles/position", 2, 3, position1);
+    w.end_frame();
+
+    GSDPlugin p;
+    OpenFile f(p(), w.close());
+    REQUIRE(f.is_open());
+    REQUIRE(f.read_structure() == MOLFILE_SUCCESS);
+
+    molfile_timestep_t ts;
+    REQUIRE(f.read_frame(ts) == MOLFILE_SUCCESS);
+    CHECK(f.read_frame(ts) == MOLFILE_ERROR);
+    }
+
+TEST_CASE("Frame chunks of the wrong type are rejected", "[timestep][malformed]")
+    {
+    GSDPlugin p;
+    molfile_timestep_t ts;
+    std::vector<float> coords, velocities;
+
+    SECTION("box stored as int32")
+        {
+        const int32_t box[6] = {10, 10, 10, 0, 0, 0};
+        const uint32_t N = 2;
+        const float position[6] = {1, 2, 3, 4, 5, 6};
+        GsdWriter w("timestep_box_int32");
+        w.chunk("configuration/box", 6, 1, box);
+        w.chunk("particles/N", 1, 1, &N);
+        w.chunk("particles/position", 2, 3, position);
+        w.end_frame();
+
+        OpenFile f(p(), w.close());
+        REQUIRE(f.is_open());
+        REQUIRE(f.read_structure() == MOLFILE_SUCCESS);
+        CHECK(f.read_frame(ts, coords, velocities, false) == MOLFILE_ERROR);
+        }
+
+    SECTION("velocity stored as int32")
+        {
+        const int32_t velocity[6] = {-1, -2, -3, -4, -5, -6};
+        GsdWriter w("timestep_velocity_int32");
+        write_two_particles(w);
+        w.chunk("particles/velocity", 2, 3, velocity);
+        w.end_frame();
+
+        OpenFile f(p(), w.close());
+        REQUIRE(f.is_open());
+        REQUIRE(f.read_structure() == MOLFILE_SUCCESS);
+        CHECK(f.read_frame(ts, coords, velocities, true) == MOLFILE_ERROR);
+        }
+
+    SECTION("step stored as double")
+        {
+        // 8 bytes, like the uint64 it should be, so only the element type tells them apart
+        const double step = 100;
+        GsdWriter w("timestep_step_double");
+        w.chunk("configuration/step", 1, 1, &step);
+        write_two_particles(w);
+        w.end_frame();
+
+        OpenFile f(p(), w.close());
+        REQUIRE(f.is_open());
+        REQUIRE(f.read_structure() == MOLFILE_SUCCESS);
+        CHECK(f.read_frame(ts, coords, velocities, false) == MOLFILE_ERROR);
+        }
+    }
+
 TEST_CASE("A file without velocities reports none", "[timestep][valid]")
     {
     GsdWriter w("timestep_no_velocity");

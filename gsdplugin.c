@@ -7,6 +7,7 @@
 #include "vmdconio.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
@@ -221,7 +222,7 @@ typedef struct
 
     int nbonds;         //!< Number of bonds
     int* bond_from;     //!< First particle in bond (1-indexed)
-    int* bond_to;       //!< Second particle in bond (2-indexed)
+    int* bond_to;       //!< Second particle in bond (1-indexed)
     typemap_t* bondmap; //!< Bond map
     } gsd_trajectory_t;
 
@@ -244,6 +245,7 @@ static gsd_trajectory_t* allocate_gsd_trajectory()
         SAFE_FREE(gsd->handle);
         free_typemap(gsd->typemap);
         free_typemap(gsd->bondmap);
+        SAFE_FREE(gsd);
         return NULL;
         }
 
@@ -292,33 +294,109 @@ static void free_gsd_trajectory(gsd_trajectory_t* gsd)
     SAFE_FREE(gsd);
     }
 
-//! Read the size of a chunk element
+//! Element types accepted for a chunk
+/*!
+ * The HOOMD schema fixes the element type of each chunk, but writers differ in signedness
+ * (gsd.hoomd stores type names as int8 and bond members as int32), so integers of either sign
+ * are accepted and their values checked against the range they must fall in.
+ */
+typedef enum
+{
+    CHUNK_INT32,   //!< 32-bit integer of either sign: counts, type ids, particle indices
+    CHUNK_INT64,   //!< 64-bit integer of either sign: timestep
+    CHUNK_FLOAT32, //!< 32-bit floating point
+    CHUNK_FLOAT64, //!< 64-bit floating point
+    CHUNK_BYTES    //!< 8-bit characters: type names
+} chunk_kind_t;
+
+//! Test whether a GSD element type is one of the types accepted for \a kind
+static bool chunk_type_is(uint8_t type, chunk_kind_t kind)
+    {
+    switch (kind)
+        {
+    case CHUNK_INT32:
+        return type == GSD_TYPE_UINT32 || type == GSD_TYPE_INT32;
+    case CHUNK_INT64:
+        return type == GSD_TYPE_UINT64 || type == GSD_TYPE_INT64;
+    case CHUNK_FLOAT32:
+        return type == GSD_TYPE_FLOAT;
+    case CHUNK_FLOAT64:
+        return type == GSD_TYPE_DOUBLE;
+    case CHUNK_BYTES:
+        return type == GSD_TYPE_UINT8 || type == GSD_TYPE_INT8 || type == GSD_TYPE_CHARACTER;
+        }
+    return false;
+    }
+
+//! Find a chunk in the GSD file and check its shape and element type
 /*!
  * \param handle Pointer to the GSD file handle
  * \param frame Frame index
- * \param name Name of chunk to read
- * \returns Size of chunk in bytes, zero if not found.
+ * \param name Name of chunk to find
+ * \param expected_N Expected number of elements in first dimension
+ * \param expected_M Expected number of elements in second dimension
+ * \param kind Element types accepted
+ * \param entry The chunk's index entry (output, may be NULL)
+ *
+ * \returns GSD_SUCCESS if the chunk is valid, 1 if it is missing, and GSD_ERROR_FILE_CORRUPT if
+ *          it has the wrong shape or element type.
  */
-static size_t read_chunk_element_size(gsd_handle_t* handle, uint64_t frame, const char* name)
+static int find_chunk(gsd_handle_t* handle,
+                      uint64_t frame,
+                      const char* name,
+                      size_t expected_N,
+                      size_t expected_M,
+                      chunk_kind_t kind,
+                      const struct gsd_index_entry** entry)
     {
-    const struct gsd_index_entry* entry = gsd_find_chunk(handle, frame, name);
-    return (entry) ? gsd_sizeof_type((enum gsd_type)entry->type) : 0;
+    const struct gsd_index_entry* found = gsd_find_chunk(handle, frame, name);
+    if (entry)
+        *entry = NULL;
+
+    if (!found)
+        {
+        // silently ignore missing entries
+        return 1;
+        }
+    else if (found->N != expected_N || found->M != expected_M)
+        {
+        vmdcon_printf(
+            VMDCON_ERROR,
+            "gsdplugin) Chunk '%s' in frame %llu has shape %llux%u, expected %llux%llu.\n",
+            name,
+            (unsigned long long)frame,
+            (unsigned long long)found->N,
+            (unsigned int)found->M,
+            (unsigned long long)expected_N,
+            (unsigned long long)expected_M);
+        return GSD_ERROR_FILE_CORRUPT;
+        }
+    else if (!chunk_type_is(found->type, kind))
+        {
+        vmdcon_printf(VMDCON_ERROR,
+                      "gsdplugin) Chunk '%s' in frame %llu has the wrong element type (%u).\n",
+                      name,
+                      (unsigned long long)frame,
+                      (unsigned int)found->type);
+        return GSD_ERROR_FILE_CORRUPT;
+        }
+
+    if (entry)
+        *entry = found;
+    return GSD_SUCCESS;
     }
 
 //! Read a chunk from the GSD file
 /*!
  * \param handle Pointer to the GSD file handle
- * \param data Array to write the data into
+ * \param data Array to write the data into, which holds \a expected_N x \a expected_M elements
  * \param frame Frame index
  * \param name Name of chunk to read
  * \param expected_N Expected number of elements in first dimension
- * \param expected_M Expected number of elements in second dimentions
- * \param element_size Expected bytes per element
+ * \param expected_M Expected number of elements in second dimension
+ * \param kind Element types accepted, which must all have the size of the elements of \a data
  *
  * \returns gsd_error if entry exists, and 1 otherwise.
- *
- * If \a expected_N is nonzero, then the chunk size is validated to ensure it
- * contains \a expected_N entries.
  */
 static int read_chunk(gsd_handle_t* handle,
                       void* data,
@@ -326,25 +404,14 @@ static int read_chunk(gsd_handle_t* handle,
                       const char* name,
                       size_t expected_N,
                       size_t expected_M,
-                      size_t element_size)
+                      chunk_kind_t kind)
     {
-    const struct gsd_index_entry* entry = gsd_find_chunk(handle, frame, name);
-    if (!entry)
-        {
-        // silently ignore missing entries
-        return 1;
-        }
-    else if (entry->N != expected_N || entry->M != expected_M
-             || gsd_sizeof_type((enum gsd_type)entry->type) != element_size)
-        {
-        vmdcon_printf(VMDCON_ERROR,
-                      "gsdplugin) Incorrect shape of chunk '%s' at frame %d.\n",
-                      name,
-                      frame);
-        return GSD_ERROR_FILE_CORRUPT;
-        }
+    const struct gsd_index_entry* entry = NULL;
+    int retval = find_chunk(handle, frame, name, expected_N, expected_M, kind, &entry);
+    if (retval != GSD_SUCCESS)
+        return retval;
 
-    int retval = gsd_read_chunk(handle, data, entry);
+    retval = gsd_read_chunk(handle, data, entry);
     if (retval == GSD_ERROR_IO)
         {
         vmdcon_printf(VMDCON_ERROR, "gsdplugin) Chunk '%s' : %s\n", name, strerror(errno));
@@ -355,6 +422,148 @@ static int read_chunk(gsd_handle_t* handle,
         }
 
     return retval;
+    }
+
+//! Read a floating-point chunk from the GSD file as 32-bit floats
+/*!
+ * \param handle Pointer to the GSD file handle
+ * \param values Array of \a N x \a M floats to fill (output)
+ * \param frame Frame index
+ * \param name Name of chunk to read
+ * \param N Expected number of elements in first dimension
+ * \param M Expected number of elements in second dimension
+ * \param buffer Temporary memory for 64-bit values
+ * \param buffer_capacity Number of bytes \a buffer can hold
+ *
+ * \returns gsd_error if entry exists, and 1 otherwise.
+ *
+ * The chunk may hold 32-bit floats, or 64-bit floats (HOOMD schema 2), which are converted.
+ */
+static int read_float_chunk(gsd_handle_t* handle,
+                            float* values,
+                            uint64_t frame,
+                            const char* name,
+                            size_t N,
+                            size_t M,
+                            void** buffer,
+                            size_t* buffer_capacity)
+    {
+    const struct gsd_index_entry* entry = gsd_find_chunk(handle, frame, name);
+    if (!entry)
+        return 1;
+
+    // 32-bit floats are read in place, and read_chunk rejects anything else that is not 64-bit
+    if (entry->type != GSD_TYPE_DOUBLE)
+        return read_chunk(handle, values, frame, name, N, M, CHUNK_FLOAT32);
+
+    size_t count = 0;
+    if (safe_multiply_size(N, M, 1, &count) != 0
+        || resize(buffer, buffer_capacity, N, M, sizeof(double)) != 0)
+        {
+        vmdcon_printf(VMDCON_ERROR, "gsdplugin) Error allocating buffer for chunk '%s'\n", name);
+        return GSD_ERROR_MEMORY_ALLOCATION_FAILED;
+        }
+
+    int retval = read_chunk(handle, *buffer, frame, name, N, M, CHUNK_FLOAT64);
+    if (retval == GSD_SUCCESS)
+        {
+        const double* doubles = (const double*)*buffer;
+        for (size_t i = 0; i < count; ++i)
+            {
+            values[i] = (float)doubles[i];
+            }
+        }
+    return retval;
+    }
+
+//! Read a list of names, such as particle or bond types, from frame 0
+/*!
+ * \param handle Pointer to the GSD file handle
+ * \param name Name of the chunk, which holds N names in M bytes each
+ * \param max_length Longest name to keep, or 0 to keep names whole
+ * \param map Names (output)
+ *
+ * \returns gsd_error if entry exists, and 1 otherwise.
+ *
+ * Names are stored as NULL terminated strings. Longer names are truncated to \a max_length.
+ */
+static int read_name_list(gsd_handle_t* handle, const char* name, size_t max_length, typemap_t* map)
+    {
+    const struct gsd_index_entry* entry = gsd_find_chunk(handle, 0, name);
+    if (!entry)
+        return 1;
+
+    // the chunk must hold bytes, because the buffer below holds N*M bytes
+    if (!chunk_type_is(entry->type, CHUNK_BYTES) || entry->N == 0 || entry->N > INT_MAX
+        || entry->M == 0)
+        {
+        vmdcon_printf(VMDCON_ERROR, "gsdplugin) Chunk '%s' is not a list of names\n", name);
+        return GSD_ERROR_FILE_CORRUPT;
+        }
+
+    char* data = (char*)safe_malloc(entry->N, entry->M, sizeof(char));
+    if (!data)
+        {
+        vmdcon_printf(VMDCON_ERROR, "gsdplugin) Error allocating buffer for '%s'\n", name);
+        return GSD_ERROR_MEMORY_ALLOCATION_FAILED;
+        }
+
+    int retval = gsd_read_chunk(handle, data, entry);
+    if (retval == GSD_ERROR_IO)
+        {
+        vmdcon_printf(VMDCON_ERROR, "gsdplugin) Names '%s' : %s\n", name, strerror(errno));
+        SAFE_FREE(data);
+        return retval;
+        }
+    else if (retval != GSD_SUCCESS)
+        {
+        vmdcon_printf(VMDCON_ERROR, "gsdplugin) Error reading names '%s'\n", name);
+        SAFE_FREE(data);
+        return retval;
+        }
+
+    if (reallocate_typemap(map, (int)entry->N) != 0)
+        {
+        vmdcon_printf(VMDCON_ERROR, "gsdplugin) Error allocating memory for names '%s'\n", name);
+        SAFE_FREE(data);
+        return GSD_ERROR_MEMORY_ALLOCATION_FAILED;
+        }
+
+    bool truncated = false;
+    for (int i = 0; i < map->ntypes; ++i)
+        {
+        const char* source = data + (size_t)i * entry->M;
+        size_t length = strnlen(source, entry->M);
+        if (max_length > 0 && length > max_length)
+            {
+            length = max_length;
+            truncated = true;
+            }
+
+        map->type[i] = (char*)malloc(length + 1);
+        if (!map->type[i])
+            {
+            vmdcon_printf(VMDCON_ERROR,
+                          "gsdplugin) Error allocating memory for names '%s'\n",
+                          name);
+            reallocate_typemap(map, 0);
+            SAFE_FREE(data);
+            return GSD_ERROR_MEMORY_ALLOCATION_FAILED;
+            }
+        memcpy(map->type[i], source, length);
+        map->type[i][length] = '\0';
+        }
+    SAFE_FREE(data);
+
+    if (truncated)
+        {
+        vmdcon_printf(VMDCON_WARN,
+                      "gsdplugin) Names in '%s' cannot exceed %d characters, truncating\n",
+                      name,
+                      (int)max_length);
+        }
+
+    return GSD_SUCCESS;
     }
 
 //! Open the GSD file for reading
@@ -372,8 +581,9 @@ static int read_chunk(gsd_handle_t* handle,
  */
 static void* open_gsd_read(const char* filename, const char* filetype, int* natoms)
     {
-    if (!filename)
+    if (!filename || !natoms)
         return NULL;
+    *natoms = 0;
 
     gsd_trajectory_t* gsd = allocate_gsd_trajectory();
     if (!gsd)
@@ -432,9 +642,9 @@ static void* open_gsd_read(const char* filename, const char* filetype, int* nato
         return NULL;
         }
 
-    // validate that at least one frame is written (is this just given?)
-    gsd->numframes = gsd_get_nframes(gsd->handle);
-    if (gsd->numframes == 0)
+    // validate that at least one frame is written
+    const uint64_t numframes = gsd_get_nframes(gsd->handle);
+    if (numframes == 0)
         {
         vmdcon_printf(VMDCON_ERROR,
                       "gsdplugin) GSD file '%s' does not contain any frames\n",
@@ -442,11 +652,20 @@ static void* open_gsd_read(const char* filename, const char* filetype, int* nato
         free_gsd_trajectory(gsd);
         return NULL;
         }
+    gsd->numframes = (int)numframes;
 
     // read the number of particles
-    *natoms = 0;
-    read_chunk(gsd->handle, natoms, 0, "particles/N", 1, 1, sizeof(int));
-    if (*natoms == 0)
+    uint32_t N = 0;
+    retval = read_chunk(gsd->handle, &N, 0, "particles/N", 1, 1, CHUNK_INT32);
+    if (retval != GSD_SUCCESS && retval != 1)
+        {
+        vmdcon_printf(VMDCON_ERROR,
+                      "gsdplugin) Cannot read the number of particles in '%s'\n",
+                      filename);
+        free_gsd_trajectory(gsd);
+        return NULL;
+        }
+    if (N == 0)
         {
         vmdcon_printf(VMDCON_ERROR,
                       "gsdplugin) No particles found in first frame of '%s'\n",
@@ -454,7 +673,8 @@ static void* open_gsd_read(const char* filename, const char* filetype, int* nato
         free_gsd_trajectory(gsd);
         return NULL;
         }
-    gsd->natoms = *natoms;
+    gsd->natoms = (int)N;
+    *natoms = gsd->natoms;
 
     return gsd;
     }
@@ -475,88 +695,27 @@ static int read_gsd_typemap(gsd_trajectory_t* gsd, molfile_atom_t* atoms)
     if (!gsd || !atoms)
         return MOLFILE_ERROR;
 
-    const struct gsd_index_entry* entry = gsd_find_chunk(gsd->handle, 0, "particles/types");
-    if (entry) // types are present
-        {
-        char* data = (char*)safe_malloc(entry->N, entry->M, sizeof(char));
-        if (!data)
-            {
-            vmdcon_printf(VMDCON_ERROR,
-                          "gsdplugin) Error allocating buffer for particle type mapping\n");
-            return MOLFILE_ERROR;
-            }
+    // type names are copied into both the name and the type of each atom
+    const size_t max_name = sizeof(atoms->name);
+    const size_t max_type = sizeof(atoms->type);
+    const size_t max_length = ((max_name < max_type) ? max_name : max_type) - 1;
 
-        int retval = gsd_read_chunk(gsd->handle, data, entry);
-        if (retval == GSD_ERROR_IO)
-            {
-            vmdcon_printf(VMDCON_ERROR,
-                          "gsdplugin) Type mapping 'particles/types' : %s\n",
-                          strerror(errno));
-            SAFE_FREE(data);
-            return MOLFILE_ERROR;
-            }
-        else if (retval != GSD_SUCCESS)
-            {
-            vmdcon_printf(VMDCON_ERROR,
-                          "gsdplugin) Error reading type mapping 'particles/types'\n");
-            SAFE_FREE(data);
-            return MOLFILE_ERROR;
-            }
-
-        // determine the maximum copy size from the molfile_atom_t
-        const size_t max_name = sizeof(atoms->name);
-        const size_t max_type = sizeof(atoms->name);
-        const size_t max_nametype = (max_name < max_type) ? max_name - 1 : max_type - 1;
-        if (max_nametype < (entry->M - 1))
-            {
-            vmdcon_printf(VMDCON_WARN,
-                          "gsdplugin) Type names cannot exceed %d characters, truncating\n",
-                          max_nametype);
-            }
-
-        // remalloc the type mapping and copy from the gsd data with null termination
-        if (reallocate_typemap(gsd->typemap, entry->N) != 0)
-            {
-            vmdcon_printf(VMDCON_ERROR,
-                          "gsdplugin) Error allocating memory for particle type mapping\n");
-            SAFE_FREE(data);
-            return MOLFILE_ERROR;
-            }
-        for (int i = 0; i < entry->N; ++i)
-            {
-            const char* name = data + i * entry->M;
-            // get size of the name
-            size_t l = strnlen(name, entry->M);
-            if (l > max_nametype)
-                {
-                l = max_nametype;
-                }
-
-            gsd->typemap->type[i] = (char*)safe_malloc(l + 1, 1, sizeof(char));
-            if (!gsd->typemap->type[i])
-                {
-                vmdcon_printf(VMDCON_ERROR,
-                              "gsdplugin) Error allocating memory for particle type\n");
-                reallocate_typemap(gsd->typemap, 0);
-                SAFE_FREE(data);
-                return MOLFILE_ERROR;
-                }
-            strncpy(gsd->typemap->type[i], name, l);
-            gsd->typemap->type[i][l] = '\0'; // force null termination
-            }
-        SAFE_FREE(data);
-        }
-    else
+    int retval = read_name_list(gsd->handle, "particles/types", max_length, gsd->typemap);
+    if (retval == 1)
         {
         // initialize default types from the HOOMD spec
-        if (reallocate_typemap(gsd->typemap, 1) != 0)
+        if (reallocate_typemap(gsd->typemap, 1) != 0
+            || !(gsd->typemap->type[0] = (char*)malloc(2 * sizeof(char))))
             {
             vmdcon_printf(VMDCON_ERROR,
                           "gsdplugin) Error allocating memory for particle type mapping\n");
             return MOLFILE_ERROR;
             }
-        gsd->typemap->type[0] = (char*)malloc(2 * sizeof(char));
-        strncpy(gsd->typemap->type[0], "A\0", 2);
+        memcpy(gsd->typemap->type[0], "A", 2);
+        }
+    else if (retval != GSD_SUCCESS)
+        {
+        return MOLFILE_ERROR;
         }
 
     return MOLFILE_SUCCESS;
@@ -584,8 +743,9 @@ static int read_gsd_types(gsd_trajectory_t* gsd, molfile_atom_t* atoms)
         return MOLFILE_ERROR;
         }
 
+    // a missing typeid chunk leaves every particle with type 0
     int retval
-        = read_chunk(gsd->handle, typeid, 0, "particles/typeid", gsd->natoms, 1, sizeof(uint32_t));
+        = read_chunk(gsd->handle, typeid, 0, "particles/typeid", gsd->natoms, 1, CHUNK_INT32);
     if (retval == GSD_SUCCESS || retval == 1)
         {
         molfile_atom_t* a = atoms;
@@ -619,168 +779,7 @@ static int read_gsd_types(gsd_trajectory_t* gsd, molfile_atom_t* atoms)
     return MOLFILE_SUCCESS;
     }
 
-//! Read particle types from the GSD file
-/*!
- * \param gsd GSD trajectory
- * \param atoms VMD atom properties
- * \param buffer Temporary memory
- * \param buffer_capacity Size of temporary memory
- *
- * \returns MOLFILE_SUCCESS on success or MOLFILE_ERROR on failure
- */
-static int
-read_gsd_mass(gsd_trajectory_t* gsd, molfile_atom_t* atoms, void** buffer, size_t* buffer_capacity)
-    {
-    if (!gsd || !atoms)
-        return MOLFILE_ERROR;
-
-    // resize buffer as needed
-    const size_t element_size = read_chunk_element_size(gsd->handle, 0, "particles/mass");
-    if (resize(buffer, buffer_capacity, gsd->natoms, 1, element_size) != 0)
-        {
-        return MOLFILE_ERROR;
-        }
-
-    // read values, accounting for different precisions
-    int retval
-        = read_chunk(gsd->handle, *buffer, 0, "particles/mass", gsd->natoms, 1, element_size);
-    if (retval == GSD_SUCCESS)
-        {
-        molfile_atom_t* a = atoms;
-        if (element_size == sizeof(double))
-            {
-            double* mass = (double*)*buffer;
-            for (int i = 0; i < gsd->natoms; ++i, ++a)
-                {
-                a->mass = mass[i];
-                }
-            }
-        else
-            {
-            float* mass = (float*)*buffer;
-            for (int i = 0; i < gsd->natoms; ++i, ++a)
-                {
-                a->mass = mass[i];
-                }
-            }
-        }
-    else if (retval != 1)
-        {
-        return MOLFILE_ERROR;
-        }
-
-    return MOLFILE_SUCCESS;
-    }
-
-//! Read particle charge from the GSD file
-/*!
- * \param gsd GSD trajectory
- * \param atoms VMD atom properties
- * \param buffer Temporary memory
- * \param buffer_capacity Size of temporary memory
- *
- * \returns MOLFILE_SUCCESS on success or MOLFILE_ERROR on failure
- */
-static int read_gsd_charge(gsd_trajectory_t* gsd,
-                           molfile_atom_t* atoms,
-                           void** buffer,
-                           size_t* buffer_capacity)
-    {
-    if (!gsd || !atoms)
-        return MOLFILE_ERROR;
-
-    // resize buffer as needed
-    const size_t element_size = read_chunk_element_size(gsd->handle, 0, "particles/charge");
-    if (resize(buffer, buffer_capacity, gsd->natoms, 1, element_size) != 0)
-        {
-        return MOLFILE_ERROR;
-        }
-
-    int retval
-        = read_chunk(gsd->handle, *buffer, 0, "particles/charge", gsd->natoms, 1, element_size);
-    if (retval == GSD_SUCCESS)
-        {
-        molfile_atom_t* a = atoms;
-        if (element_size == sizeof(double))
-            {
-            double* charge = (double*)*buffer;
-            for (int i = 0; i < gsd->natoms; ++i, ++a)
-                {
-                a->charge = charge[i];
-                }
-            }
-        else
-            {
-            float* charge = (float*)*buffer;
-            for (int i = 0; i < gsd->natoms; ++i, ++a)
-                {
-                a->charge = charge[i];
-                }
-            }
-        }
-    else if (retval != 1)
-        {
-        return MOLFILE_ERROR;
-        }
-
-    return MOLFILE_SUCCESS;
-    }
-
-//! Read particle radius from the GSD file
-/*!
- * \param gsd GSD trajectory
- * \param atoms VMD atom properties
- * \param buffer Temporary memory
- * \param buffer_capacity Size of temporary memory
- *
- * \returns MOLFILE_SUCCESS on success or MOLFILE_ERROR on failure
- */
-static int read_gsd_radius(gsd_trajectory_t* gsd,
-                           molfile_atom_t* atoms,
-                           void** buffer,
-                           size_t* buffer_capacity)
-    {
-    if (!gsd || !atoms)
-        return MOLFILE_ERROR;
-
-    // resize buffer as needed
-    const size_t element_size = read_chunk_element_size(gsd->handle, 0, "particles/diameter");
-    if (resize(buffer, buffer_capacity, gsd->natoms, 1, element_size) != 0)
-        {
-        return MOLFILE_ERROR;
-        }
-
-    int retval
-        = read_chunk(gsd->handle, *buffer, 0, "particles/diameter", gsd->natoms, 1, element_size);
-    if (retval == GSD_SUCCESS)
-        {
-        molfile_atom_t* a = atoms;
-        if (element_size == sizeof(double))
-            {
-            double* diameter = (double*)*buffer;
-            for (int i = 0; i < gsd->natoms; ++i, ++a)
-                {
-                a->radius = 0.5f * diameter[i];
-                }
-            }
-        else
-            {
-            float* diameter = (float*)*buffer;
-            for (int i = 0; i < gsd->natoms; ++i, ++a)
-                {
-                a->radius = 0.5f * diameter[i];
-                }
-            }
-        }
-    else if (retval != 1)
-        {
-        return MOLFILE_ERROR;
-        }
-
-    return MOLFILE_SUCCESS;
-    }
-
-//! Read particle types from the GSD file
+//! Read particle properties from the GSD file
 /*!
  * \param mydata GSD trajectory
  * \param optflags VMD optional flags (output)
@@ -789,33 +788,32 @@ static int read_gsd_radius(gsd_trajectory_t* gsd,
  * \returns MOLFILE_SUCCESS on success or MOLFILE_ERROR on failure
  *
  * Atom properties are first set to their default values, per the HOOMD schema,
- * and then we attempt to read the data from frame 0.
+ * and then we attempt to read the data from frame 0. Mass, charge, and diameter
+ * keep their defaults when the file does not hold them; the radius is half the
+ * diameter.
  *
  * \sa read_gsd_types for how types are read
- * \sa read_gsd_mass for how masses are read
- * \sa read_gsd_charge for how charge is read
- * \sa read_gsd_radius for how radius is read
  */
 static int read_gsd_structure(void* mydata, int* optflags, molfile_atom_t* atoms)
     {
     gsd_trajectory_t* gsd = (gsd_trajectory_t*)mydata;
+    if (!gsd || !optflags || !atoms)
+        return MOLFILE_ERROR;
 
-        // loop through the atoms and fill in with defaults per the HOOMD GSD schema
+    // loop through the atoms and fill in with defaults per the HOOMD GSD schema
+    for (int i = 0; i < gsd->natoms; ++i)
         {
-        molfile_atom_t* a = atoms;
-        for (int i = 0; i < gsd->natoms; ++i, ++a)
-            {
-            strncpy(a->name, "A\0", sizeof(atoms->name));
-            strncpy(a->type, "A\0", sizeof(atoms->type));
-            a->resname[0] = '\0';
-            a->resid = 0;
-            a->segid[0] = '\0';
-            a->chain[0] = '\0';
+        molfile_atom_t* a = &atoms[i];
+        strncpy(a->name, "A\0", sizeof(atoms->name));
+        strncpy(a->type, "A\0", sizeof(atoms->type));
+        a->resname[0] = '\0';
+        a->resid = 0;
+        a->segid[0] = '\0';
+        a->chain[0] = '\0';
 
-            a->mass = 1.0f;
-            a->charge = 0.0f;
-            a->radius = 0.5f;
-            }
+        a->mass = 1.0f;
+        a->charge = 0.0f;
+        a->radius = 0.5f;
         }
     *optflags = MOLFILE_MASS | MOLFILE_CHARGE | MOLFILE_RADIUS;
 
@@ -823,100 +821,76 @@ static int read_gsd_structure(void* mydata, int* optflags, molfile_atom_t* atoms
     if (read_gsd_types(gsd, atoms) != MOLFILE_SUCCESS)
         return MOLFILE_ERROR;
 
-    // shared buffer for optional properties
+    // per-particle values, and temporary memory for 64-bit values
+    float* values = (float*)safe_malloc(gsd->natoms, 1, sizeof(float));
     void* buffer = NULL;
     size_t buffer_capacity = 0;
+    if (!values)
+        {
+        vmdcon_printf(VMDCON_ERROR, "gsdplugin) Error allocating buffer for particle properties\n");
+        return MOLFILE_ERROR;
+        }
 
     // mass
-    if (read_gsd_mass(gsd, atoms, &buffer, &buffer_capacity) != MOLFILE_SUCCESS)
+    int retval = read_float_chunk(gsd->handle,
+                                  values,
+                                  0,
+                                  "particles/mass",
+                                  gsd->natoms,
+                                  1,
+                                  &buffer,
+                                  &buffer_capacity);
+    if (retval == GSD_SUCCESS)
         {
-        SAFE_FREE(buffer);
-        return MOLFILE_ERROR;
+        for (int i = 0; i < gsd->natoms; ++i)
+            {
+            atoms[i].mass = values[i];
+            }
         }
+
     // charge
-    if (read_gsd_charge(gsd, atoms, &buffer, &buffer_capacity) != MOLFILE_SUCCESS)
+    if (retval == GSD_SUCCESS || retval == 1)
         {
-        SAFE_FREE(buffer);
-        return MOLFILE_ERROR;
-        }
-    // radius
-    if (read_gsd_radius(gsd, atoms, &buffer, &buffer_capacity) != MOLFILE_SUCCESS)
-        {
-        SAFE_FREE(buffer);
-        return MOLFILE_ERROR;
-        }
-    SAFE_FREE(buffer);
-
-    return MOLFILE_SUCCESS;
-    }
-
-//! Read the type map from the GSD file into the trajectory
-/*!
- * \param handle GSD file handle
- * \param name Name of the bond map chunk
- * \param bondmap Bond name map (output)
- *
- * \returns MOLFILE_SUCCESS or MOLFILE_ERROR on success / failure.
- *
- * Reads in the bond type map from frame 0 of the GSD file as NULL terminated strings,
- * and saves it into \a bondmap. This method may be used to read bond, angle, and dihedral names.
- */
-static int read_bondmap(gsd_handle_t* handle, const char* name, typemap_t* bondmap)
-    {
-    const struct gsd_index_entry* entry = gsd_find_chunk(handle, 0, name);
-    if (entry) // types are present
-        {
-        char* data = (char*)safe_malloc(entry->N, entry->M, sizeof(char));
-        int retval = gsd_read_chunk(handle, data, entry);
-        if (retval == GSD_ERROR_IO)
+        retval = read_float_chunk(gsd->handle,
+                                  values,
+                                  0,
+                                  "particles/charge",
+                                  gsd->natoms,
+                                  1,
+                                  &buffer,
+                                  &buffer_capacity);
+        if (retval == GSD_SUCCESS)
             {
-            vmdcon_printf(VMDCON_ERROR,
-                          "gsdplugin) Bond type mapping '%s' : %s\n",
-                          name,
-                          strerror(errno));
-            SAFE_FREE(data);
-            return MOLFILE_ERROR;
-            }
-        else if (retval != GSD_SUCCESS)
-            {
-            vmdcon_printf(VMDCON_ERROR, "gsdplugin) Error reading bond type mapping '%s'\n", name);
-            SAFE_FREE(data);
-            return MOLFILE_ERROR;
-            }
-
-        if (reallocate_typemap(bondmap, entry->N) != 0)
-            {
-            vmdcon_printf(VMDCON_ERROR,
-                          "gsdplugin) Error allocating memory for bond type mapping\n");
-            SAFE_FREE(data);
-            return MOLFILE_ERROR;
-            }
-        if (bondmap && bondmap->type)
-            {
-            for (int i = 0; i < entry->N; ++i)
+            for (int i = 0; i < gsd->natoms; ++i)
                 {
-                const char* name = data + i * entry->M;
-                // get size of the name
-                size_t l = strnlen(name, entry->M);
-
-                // resizing guarantees that all member chars are nulled, so can just malloc
-                bondmap->type[i] = (char*)malloc((l + 1) * sizeof(char));
-                if (!bondmap->type[i])
-                    {
-                    vmdcon_printf(VMDCON_ERROR,
-                                  "gsdplugin) Error allocating memory for particle type\n");
-                    reallocate_typemap(bondmap, 0);
-                    SAFE_FREE(data);
-                    return MOLFILE_ERROR;
-                    }
-                strncpy(bondmap->type[i], name, l);
-                bondmap->type[i][l] = '\0'; // force null termination
+                atoms[i].charge = values[i];
                 }
             }
-        SAFE_FREE(data);
         }
 
-    return MOLFILE_SUCCESS;
+    // radius, from HOOMD's diameter
+    if (retval == GSD_SUCCESS || retval == 1)
+        {
+        retval = read_float_chunk(gsd->handle,
+                                  values,
+                                  0,
+                                  "particles/diameter",
+                                  gsd->natoms,
+                                  1,
+                                  &buffer,
+                                  &buffer_capacity);
+        if (retval == GSD_SUCCESS)
+            {
+            for (int i = 0; i < gsd->natoms; ++i)
+                {
+                atoms[i].radius = 0.5f * values[i];
+                }
+            }
+        }
+
+    SAFE_FREE(values);
+    SAFE_FREE(buffer);
+    return (retval == GSD_SUCCESS || retval == 1) ? MOLFILE_SUCCESS : MOLFILE_ERROR;
     }
 
 //! Read the bonds from the GSD file into the trajectory
@@ -933,8 +907,9 @@ static int read_bondmap(gsd_handle_t* handle, const char* name, typemap_t* bondm
  * \returns MOLFILE_SUCCESS on success or MOLFILE_ERROR on failure
  *
  * HOOMD GSD does not supply any bond order data, so \a bondorder is set to
- * a NULL pointer. Bonds are read in, and converted to VMD 1-indexing. Bond names
- * are read in using a typemap_t, and are stored in the GSD trajectory \a mydata.
+ * a NULL pointer. Bonds are read in, checked against the number of particles,
+ * and converted to VMD 1-indexing. Bond names are read in using a typemap_t,
+ * and are stored in the GSD trajectory \a mydata.
  */
 static int read_gsd_bonds(void* mydata,
                           int* nbonds,
@@ -958,8 +933,9 @@ static int read_gsd_bonds(void* mydata,
 
     // check number of bonds and exit early if no bonds are present, or on read error
     gsd_trajectory_t* gsd = (gsd_trajectory_t*)mydata;
-    int retval = read_chunk(gsd->handle, &gsd->nbonds, 0, "bonds/N", 1, 1, sizeof(int));
-    if (retval == 1 || gsd->nbonds == 0)
+    uint32_t N = 0;
+    int retval = read_chunk(gsd->handle, &N, 0, "bonds/N", 1, 1, CHUNK_INT32);
+    if (retval == 1 || (retval == GSD_SUCCESS && N == 0))
         {
         // return successfully if bonds are not present in the file
         return MOLFILE_SUCCESS;
@@ -970,16 +946,29 @@ static int read_gsd_bonds(void* mydata,
         return MOLFILE_ERROR;
         }
 
+    // check the bond members before allocating for them, so a false count cannot force a large
+    // allocation
+    retval = find_chunk(gsd->handle, 0, "bonds/group", N, 2, CHUNK_INT32, NULL);
+    if (retval == 1)
+        {
+        vmdcon_printf(VMDCON_ERROR, "gsdplugin) 'bonds/N' is %u but 'bonds/group' is missing\n", N);
+        }
+    if (retval != GSD_SUCCESS)
+        {
+        return MOLFILE_ERROR;
+        }
+
     // acquire the bondname map
-    if (read_bondmap(gsd->handle, "bonds/types", gsd->bondmap) != MOLFILE_SUCCESS)
+    retval = read_name_list(gsd->handle, "bonds/types", 0, gsd->bondmap);
+    if (retval != GSD_SUCCESS && retval != 1)
         {
         return MOLFILE_ERROR;
         }
 
     // read in the bonds, and remap them with 1-indexing
-    uint32_t* bonds = (uint32_t*)safe_malloc(gsd->nbonds, 2, sizeof(uint32_t));
-    gsd->bond_from = (int*)safe_malloc(gsd->nbonds, 1, sizeof(int));
-    gsd->bond_to = (int*)safe_malloc(gsd->nbonds, 1, sizeof(int));
+    uint32_t* bonds = (uint32_t*)safe_malloc(N, 2, sizeof(uint32_t));
+    gsd->bond_from = (int*)safe_malloc(N, 1, sizeof(int));
+    gsd->bond_to = (int*)safe_malloc(N, 1, sizeof(int));
     if (!bonds || !gsd->bond_from || !gsd->bond_to)
         {
         vmdcon_printf(VMDCON_ERROR, "gsdplugin) Failed to allocate memory for bonds\n");
@@ -989,22 +978,22 @@ static int read_gsd_bonds(void* mydata,
         return MOLFILE_ERROR;
         }
 
-    retval = read_chunk(gsd->handle, bonds, 0, "bonds/group", gsd->nbonds, 2, sizeof(uint32_t));
+    retval = read_chunk(gsd->handle, bonds, 0, "bonds/group", N, 2, CHUNK_INT32);
+    for (uint32_t i = 0; retval == GSD_SUCCESS && i < N; ++i)
+        {
+        gsd->bond_from[i] = (int)bonds[2 * i] + 1;
+        gsd->bond_to[i] = (int)bonds[2 * i + 1] + 1;
+        }
+    SAFE_FREE(bonds);
     if (retval != GSD_SUCCESS)
         {
-        SAFE_FREE(bonds);
         SAFE_FREE(gsd->bond_from);
         SAFE_FREE(gsd->bond_to);
         return MOLFILE_ERROR;
         }
-    for (int i = 0; i < gsd->nbonds; ++i)
-        {
-        gsd->bond_from[i] = bonds[2 * i] + 1;
-        gsd->bond_to[i] = bonds[2 * i + 1] + 1;
-        }
-    SAFE_FREE(bonds);
 
     // successful read, so set pointers now
+    gsd->nbonds = (int)N;
     *nbonds = gsd->nbonds;
     *from = gsd->bond_from;
     *to = gsd->bond_to;
@@ -1037,6 +1026,177 @@ static int read_gsd_timestep_metadata(void* mydata, molfile_timestep_metadata_t*
 
     const struct gsd_index_entry* entry = gsd_find_chunk(gsd->handle, 0, "particles/velocity");
     meta->has_velocities = (entry != NULL);
+
+    return MOLFILE_SUCCESS;
+    }
+
+//! Reads the current frame of the GSD trajectory into a VMD timestep
+/*!
+ * \param gsd GSD trajectory
+ * \param natoms Number of atoms VMD expects in the frame
+ * \param ts VMD timestep data (output)
+ * \param buffer Temporary memory for 64-bit values
+ * \param buffer_capacity Number of bytes \a buffer can hold
+ *
+ * \returns MOLFILE_SUCCESS on success, and MOLFILE_ERROR on failure.
+ *
+ * \sa read_gsd_timestep
+ */
+static int read_gsd_frame(gsd_trajectory_t* gsd,
+                          int natoms,
+                          molfile_timestep_t* ts,
+                          void** buffer,
+                          size_t* buffer_capacity)
+    {
+    // read the number of particles as a sanity check
+    uint32_t cur_natoms = 0;
+    int retval = read_chunk(gsd->handle, &cur_natoms, gsd->frame, "particles/N", 1, 1, CHUNK_INT32);
+    if (retval == 1)
+        {
+        retval = read_chunk(gsd->handle, &cur_natoms, 0, "particles/N", 1, 1, CHUNK_INT32);
+        }
+    if (retval != GSD_SUCCESS)
+        {
+        vmdcon_printf(VMDCON_ERROR,
+                      "gsdplugin) Error reading number of particles from frame %d, aborting.\n",
+                      gsd->frame);
+        return MOLFILE_ERROR;
+        }
+    else if (cur_natoms != (uint32_t)gsd->natoms)
+        {
+        vmdcon_printf(VMDCON_ERROR,
+                      "gsdplugin) VMD does not support changing number of particles (%u in "
+                      "frame %d, but %d in frame 0), aborting.\n",
+                      cur_natoms,
+                      gsd->frame,
+                      gsd->natoms);
+        return MOLFILE_ERROR;
+        }
+
+    // read frame timestep
+    uint64_t timestep = 0;
+    retval
+        = read_chunk(gsd->handle, &timestep, gsd->frame, "configuration/step", 1, 1, CHUNK_INT64);
+    if (retval == GSD_SUCCESS || retval == 1)
+        {
+        ts->physical_time = (double)timestep;
+        }
+    else
+        {
+        vmdcon_printf(VMDCON_ERROR,
+                      "gsdplugin) Error reading timestep from frame %d, aborting.\n",
+                      gsd->frame);
+        return MOLFILE_ERROR;
+        }
+
+    // read the box, defaulting to frame 0, and convert tilt factors to angles
+    float box[6] = {1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f}; // default box specification
+    retval = read_float_chunk(gsd->handle,
+                              box,
+                              gsd->frame,
+                              "configuration/box",
+                              6,
+                              1,
+                              buffer,
+                              buffer_capacity);
+    if (retval == 1)
+        {
+        retval = read_float_chunk(gsd->handle,
+                                  box,
+                                  0,
+                                  "configuration/box",
+                                  6,
+                                  1,
+                                  buffer,
+                                  buffer_capacity);
+        }
+    if (retval != GSD_SUCCESS)
+        {
+        vmdcon_printf(VMDCON_ERROR,
+                      "gsdplugin) Error reading box from frame %d, aborting.\n",
+                      gsd->frame);
+        return MOLFILE_ERROR;
+        }
+
+    if (box[3] != 0.0f || box[4] != 0.0f || box[5] != 0.0f)
+        {
+        // define lattice constants in terms of box size and tilt factors
+        const double xy = (double)box[3];
+        const double xz = (double)box[4];
+        const double yz = (double)box[5];
+        const double norm1 = sqrt(1.0 + xy * xy);
+        const double norm2 = sqrt(1.0 + xz * xz + yz * yz);
+
+        ts->A = box[0];
+        ts->B = (float)(norm1 * box[1]);
+        ts->C = (float)(norm2 * box[2]);
+
+        // need to resolve the tilt factors into angles
+        const double cos_gamma = xy / norm1;
+        const double cos_beta = xz / norm2;
+        const double cos_alpha = (xy * xz + yz) / (norm1 * norm2);
+
+        ts->alpha = (float)(acos(cos_alpha) * (180. / M_PI));
+        ts->beta = (float)(acos(cos_beta) * (180. / M_PI));
+        ts->gamma = (float)(acos(cos_gamma) * (180. / M_PI));
+        }
+    else // orthorhombic
+        {
+        ts->A = box[0];
+        ts->B = box[1];
+        ts->C = box[2];
+        ts->alpha = 90.0f;
+        ts->beta = 90.0f;
+        ts->gamma = 90.0f;
+        }
+
+    // read positions
+    retval = read_float_chunk(gsd->handle,
+                              ts->coords,
+                              gsd->frame,
+                              "particles/position",
+                              gsd->natoms,
+                              3,
+                              buffer,
+                              buffer_capacity);
+    if (retval != GSD_SUCCESS)
+        {
+        vmdcon_printf(VMDCON_ERROR,
+                      "gsdplugin) Error reading particle positions from frame %d, aborting.\n",
+                      gsd->frame);
+        return MOLFILE_ERROR;
+        }
+
+    // read frame velocities, defaulting to frame 0
+    if (ts->velocities != NULL)
+        {
+        retval = read_float_chunk(gsd->handle,
+                                  ts->velocities,
+                                  gsd->frame,
+                                  "particles/velocity",
+                                  gsd->natoms,
+                                  3,
+                                  buffer,
+                                  buffer_capacity);
+        if (retval == 1)
+            {
+            retval = read_float_chunk(gsd->handle,
+                                      ts->velocities,
+                                      0,
+                                      "particles/velocity",
+                                      gsd->natoms,
+                                      3,
+                                      buffer,
+                                      buffer_capacity);
+            }
+        if (retval != GSD_SUCCESS)
+            {
+            vmdcon_printf(VMDCON_ERROR,
+                          "gsdplugin) Error reading particle velocities from frame %d, aborting.\n",
+                          gsd->frame);
+            return MOLFILE_ERROR;
+            }
+        }
 
     return MOLFILE_SUCCESS;
     }
@@ -1076,293 +1236,20 @@ static int read_gsd_timestep(void* mydata, int natoms, molfile_timestep_t* ts)
     if (gsd->frame >= gsd->numframes)
         return MOLFILE_EOF;
 
+    int retval = MOLFILE_SUCCESS;
     if (ts)
         {
-        // read the number of particles as a sanity check
-        int cur_natoms = 0;
-        int retval
-            = read_chunk(gsd->handle, &cur_natoms, gsd->frame, "particles/N", 1, 1, sizeof(int));
-        if (retval == 1)
-            {
-            retval = read_chunk(gsd->handle, &cur_natoms, 0, "particles/N", 1, 1, sizeof(int));
-            }
-        if (retval != GSD_SUCCESS)
-            {
-            vmdcon_printf(VMDCON_ERROR,
-                          "gsdplugin) Error reading number of particles from frame %d, aborting.\n",
-                          gsd->frame);
-            ++gsd->frame;
-            return MOLFILE_ERROR;
-            }
-        else if (cur_natoms != natoms)
-            {
-            vmdcon_printf(VMDCON_ERROR,
-                          "gsdplugin) VMD does not support changing number of particles (%d in "
-                          "frame %d, but %d in frame 0), aborting.\n",
-                          cur_natoms,
-                          gsd->frame,
-                          natoms);
-            ++gsd->frame;
-            return MOLFILE_ERROR;
-            }
-
-        // read frame timestep
-        uint64_t timestep = 0;
-        retval = read_chunk(gsd->handle,
-                            &timestep,
-                            gsd->frame,
-                            "configuration/step",
-                            1,
-                            1,
-                            sizeof(uint64_t));
-        if (retval == GSD_SUCCESS || retval == 1)
-            {
-            ts->physical_time = (double)timestep;
-            }
-        else
-            {
-            vmdcon_printf(VMDCON_ERROR,
-                          "gsdplugin) Error reading timestep from frame %d, aborting.\n",
-                          gsd->frame);
-            ++gsd->frame;
-            return MOLFILE_ERROR;
-            }
-
-        // read the box and convert tilt factors to angles
-        float box[6] = {1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f}; // default box specification
-            {
-            // get size of float for box, using either current frame or frame 0
-            uint64_t box_frame = gsd->frame;
-            size_t element_size
-                = read_chunk_element_size(gsd->handle, box_frame, "configuration/box");
-            if (element_size == 0)
-                {
-                box_frame = 0;
-                element_size = read_chunk_element_size(gsd->handle, box_frame, "configuration/box");
-                }
-
-            int retval = GSD_ERROR_FILE_CORRUPT;
-            if (element_size == sizeof(double))
-                {
-                double buffer[6];
-                retval = read_chunk(gsd->handle,
-                                    buffer,
-                                    box_frame,
-                                    "configuration/box",
-                                    6,
-                                    1,
-                                    element_size);
-                if (retval == GSD_SUCCESS)
-                    {
-                    for (int i = 0; i < 6; ++i)
-                        {
-                        box[i] = buffer[i];
-                        }
-                    }
-                }
-            else if (element_size == sizeof(float))
-                {
-                retval = read_chunk(gsd->handle,
-                                    box,
-                                    box_frame,
-                                    "configuration/box",
-                                    6,
-                                    1,
-                                    element_size);
-                }
-
-            if (retval != GSD_SUCCESS)
-                {
-                vmdcon_printf(VMDCON_ERROR,
-                              "gsdplugin) Error reading box from frame %d, aborting.\n",
-                              gsd->frame);
-                ++gsd->frame;
-                return MOLFILE_ERROR;
-                }
-
-            if (box[3] != 0.0f || box[4] != 0.0f || box[5] != 0.0f)
-                {
-                // define lattice constants in terms of box size and tilt factors
-                const double xy = (double)box[3];
-                const double xz = (double)box[4];
-                const double yz = (double)box[5];
-                const double norm1 = sqrt(1.0 + xy * xy);
-                const double norm2 = sqrt(1.0 + xz * xz + yz * yz);
-
-                ts->A = box[0];
-                ts->B = (float)(norm1 * box[1]);
-                ts->C = (float)(norm2 * box[2]);
-
-                // need to resolve the tilt factors into angles
-                const double cos_gamma = xy / norm1;
-                const double cos_beta = xz / norm2;
-                const double cos_alpha = (xy * xz + yz) / (norm1 * norm2);
-
-                ts->alpha = (float)(acos(cos_alpha) * (180. / M_PI));
-                ts->beta = (float)(acos(cos_beta) * (180. / M_PI));
-                ts->gamma = (float)(acos(cos_gamma) * (180. / M_PI));
-                }
-            else // orthorhombic
-                {
-                ts->A = box[0];
-                ts->B = box[1];
-                ts->C = box[2];
-                ts->alpha = 90.0f;
-                ts->beta = 90.0f;
-                ts->gamma = 90.0f;
-                }
-            }
-
-        // buffer for positions and velocities
-        double* particle_buffer = NULL;
-        size_t particle_buffer_capacity = 0;
-
-            // read positions
-            {
-            size_t element_size
-                = read_chunk_element_size(gsd->handle, gsd->frame, "particles/position");
-
-            int retval = GSD_ERROR_FILE_CORRUPT;
-            if (element_size == sizeof(double))
-                {
-                if (resize((void**)&particle_buffer,
-                           &particle_buffer_capacity,
-                           gsd->natoms,
-                           3,
-                           element_size)
-                    != 0)
-                    {
-                    vmdcon_printf(VMDCON_ERROR,
-                                  "gsdplugin) Error allocating buffer for particle positions from "
-                                  "frame %d, aborting.\n",
-                                  gsd->frame);
-                    SAFE_FREE(particle_buffer);
-                    ++gsd->frame;
-                    return MOLFILE_ERROR;
-                    }
-
-                retval = read_chunk(gsd->handle,
-                                    particle_buffer,
-                                    gsd->frame,
-                                    "particles/position",
-                                    gsd->natoms,
-                                    3,
-                                    element_size);
-
-                if (retval == GSD_SUCCESS)
-                    {
-                    // this call is always safe because the malloc above succeed
-                    size_t num_elements = 0;
-                    safe_multiply_size(gsd->natoms, 3, 1, &num_elements);
-                    for (size_t i = 0; i < num_elements; ++i)
-                        {
-                        ts->coords[i] = particle_buffer[i];
-                        }
-                    }
-                }
-            else if (element_size == sizeof(float))
-                {
-                retval = read_chunk(gsd->handle,
-                                    ts->coords,
-                                    gsd->frame,
-                                    "particles/position",
-                                    gsd->natoms,
-                                    3,
-                                    element_size);
-                }
-
-            if (retval != GSD_SUCCESS)
-                {
-                vmdcon_printf(
-                    VMDCON_ERROR,
-                    "gsdplugin) Error reading particle positions from frame %d, aborting.\n",
-                    gsd->frame);
-                SAFE_FREE(particle_buffer);
-                ++gsd->frame;
-                return MOLFILE_ERROR;
-                }
-            }
-
-        // read frame velocities
-        if (ts->velocities != NULL)
-            {
-            uint64_t velocity_frame = gsd->frame;
-            size_t element_size
-                = read_chunk_element_size(gsd->handle, velocity_frame, "particles/velocity");
-            if (element_size == 0)
-                {
-                velocity_frame = 0;
-                element_size
-                    = read_chunk_element_size(gsd->handle, velocity_frame, "particles/velocity");
-                }
-
-            int retval = GSD_ERROR_FILE_CORRUPT;
-            if (element_size == sizeof(double))
-                {
-                if (resize((void**)&particle_buffer,
-                           &particle_buffer_capacity,
-                           gsd->natoms,
-                           3,
-                           element_size)
-                    != 0)
-                    {
-                    vmdcon_printf(VMDCON_ERROR,
-                                  "gsdplugin) Error allocating buffer for particle velocities from "
-                                  "frame %d, aborting.\n",
-                                  gsd->frame);
-                    SAFE_FREE(particle_buffer);
-                    ++gsd->frame;
-                    return MOLFILE_ERROR;
-                    }
-
-                retval = read_chunk(gsd->handle,
-                                    particle_buffer,
-                                    velocity_frame,
-                                    "particles/velocity",
-                                    gsd->natoms,
-                                    3,
-                                    element_size);
-
-                if (retval == GSD_SUCCESS)
-                    {
-                    // this call is always safe because the malloc above succeed
-                    size_t num_elements = 0;
-                    safe_multiply_size(gsd->natoms, 3, 1, &num_elements);
-                    for (size_t i = 0; i < num_elements; ++i)
-                        {
-                        ts->velocities[i] = particle_buffer[i];
-                        }
-                    }
-                }
-            else if (element_size == sizeof(float))
-                {
-                retval = read_chunk(gsd->handle,
-                                    ts->velocities,
-                                    velocity_frame,
-                                    "particles/velocity",
-                                    gsd->natoms,
-                                    3,
-                                    element_size);
-                }
-
-            if (retval != GSD_SUCCESS)
-                {
-                vmdcon_printf(
-                    VMDCON_ERROR,
-                    "gsdplugin) Error reading particle velocities from frame %d, aborting.\n",
-                    gsd->frame);
-                SAFE_FREE(particle_buffer);
-                ++gsd->frame;
-                return MOLFILE_ERROR;
-                }
-            }
-
-        SAFE_FREE(particle_buffer);
+        // temporary memory for 64-bit values
+        void* buffer = NULL;
+        size_t buffer_capacity = 0;
+        retval = read_gsd_frame(gsd, natoms, ts, &buffer, &buffer_capacity);
+        SAFE_FREE(buffer);
         }
 
+    // advance even after an error, so that the next call moves on to the next frame
     ++gsd->frame;
 
-    return MOLFILE_SUCCESS;
+    return retval;
     }
 
 //! Closes the GSD file for reading

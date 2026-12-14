@@ -89,6 +89,44 @@ TEST_CASE("Bonds stored as signed integers are accepted", "[bonds][valid]")
     CHECK(names[1] == "BB");
     }
 
+TEST_CASE("Bond type names that are not stored as bytes are rejected", "[bonds][malformed]")
+    {
+    // read as bytes, 8 four-byte integers overflowed the name buffer
+    const uint32_t names[8] = {0};
+    const uint32_t group[2] = {0, 1};
+    const uint32_t nbonds = 1;
+    GsdWriter w("bonds_types_uint32");
+    write_two_particles(w);
+    w.chunk("bonds/N", 1, 1, &nbonds);
+    w.chunk("bonds/types", 1, 8, names);
+    w.chunk("bonds/group", 1, 2, group);
+    w.end_frame();
+
+    GSDPlugin p;
+    OpenFile f(p(), w.close());
+    REQUIRE(f.is_open());
+    REQUIRE(f.read_structure() == MOLFILE_SUCCESS);
+    CHECK(f.read_bonds() == MOLFILE_ERROR);
+    }
+
+TEST_CASE("A malformed bond count is an error rather than no bonds", "[bonds][malformed]")
+    {
+    // bonds/N must hold one value; two of them used to be read as "no bonds"
+    const uint32_t nbonds[2] = {1, 1};
+    const uint32_t group[2] = {0, 1};
+    GsdWriter w("bonds_count_shape");
+    write_two_particles(w);
+    w.chunk("bonds/N", 2, 1, nbonds);
+    w.chunk("bonds/group", 1, 2, group);
+    w.end_frame();
+
+    GSDPlugin p;
+    OpenFile f(p(), w.close());
+    REQUIRE(f.is_open());
+    REQUIRE(f.read_structure() == MOLFILE_SUCCESS);
+    CHECK(f.read_bonds() == MOLFILE_ERROR);
+    }
+
 TEST_CASE("A bond count without a bond list is an error", "[bonds][malformed]")
     {
     const uint32_t nbonds = 1;
