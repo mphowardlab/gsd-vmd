@@ -204,6 +204,41 @@ TEST_CASE("A file without frames or particles is rejected", "[open][malformed]")
         }
     }
 
+TEST_CASE("Particle counts VMD cannot hold are rejected when the file is opened",
+          "[open][malformed]")
+    {
+    const float box[6] = {10, 10, 10, 0, 0, 0};
+    const float position[6] = {1, 2, 3, 4, 5, 6};
+    GSDPlugin p;
+
+    SECTION("count stored as a float")
+        {
+        // 2.0f has the bit pattern of 2^30, which was read as the particle count
+        const float N = 2.0f;
+        GsdWriter w("open_count_float");
+        w.chunk("configuration/box", 6, 1, box);
+        w.chunk("particles/N", 1, 1, &N);
+        w.chunk("particles/position", 2, 3, position);
+        w.end_frame();
+
+        OpenFile f(p(), w.close());
+        CHECK_FALSE(f.is_open());
+        }
+
+    SECTION("count above INT_MAX")
+        {
+        // reported to VMD as a negative number of atoms
+        const uint32_t N = 0x80000000u;
+        GsdWriter w("open_count_too_large");
+        w.chunk("configuration/box", 6, 1, box);
+        w.chunk("particles/N", 1, 1, &N);
+        w.end_frame();
+
+        OpenFile f(p(), w.close());
+        CHECK_FALSE(f.is_open());
+        }
+    }
+
 TEST_CASE("A file whose index is at an odd offset is read", "[open][valid]")
     {
     // GSD 4.2 moved a growing index to wherever the file ended, and then read every entry of it

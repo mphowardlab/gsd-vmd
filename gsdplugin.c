@@ -642,7 +642,7 @@ static void* open_gsd_read(const char* filename, const char* filetype, int* nato
         return NULL;
         }
 
-    // validate that at least one frame is written
+    // validate that at least one frame is written, and no more than VMD can count
     const uint64_t numframes = gsd_get_nframes(gsd->handle);
     if (numframes == 0)
         {
@@ -652,9 +652,17 @@ static void* open_gsd_read(const char* filename, const char* filetype, int* nato
         free_gsd_trajectory(gsd);
         return NULL;
         }
+    if (numframes > INT_MAX)
+        {
+        vmdcon_printf(VMDCON_ERROR,
+                      "gsdplugin) GSD file '%s' has too many frames for VMD\n",
+                      filename);
+        free_gsd_trajectory(gsd);
+        return NULL;
+        }
     gsd->numframes = (int)numframes;
 
-    // read the number of particles
+    // read the number of particles, which VMD holds in an int
     uint32_t N = 0;
     retval = read_chunk(gsd->handle, &N, 0, "particles/N", 1, 1, CHUNK_INT32);
     if (retval != GSD_SUCCESS && retval != 1)
@@ -670,6 +678,15 @@ static void* open_gsd_read(const char* filename, const char* filetype, int* nato
         vmdcon_printf(VMDCON_ERROR,
                       "gsdplugin) No particles found in first frame of '%s'\n",
                       filename);
+        free_gsd_trajectory(gsd);
+        return NULL;
+        }
+    if (N > INT_MAX)
+        {
+        vmdcon_printf(VMDCON_ERROR,
+                      "gsdplugin) '%s' has %u particles, more than VMD can hold\n",
+                      filename,
+                      (unsigned int)N);
         free_gsd_trajectory(gsd);
         return NULL;
         }
@@ -945,6 +962,11 @@ static int read_gsd_bonds(void* mydata,
         // exit with read error
         return MOLFILE_ERROR;
         }
+    if (N > INT_MAX)
+        {
+        vmdcon_printf(VMDCON_ERROR, "gsdplugin) %u bonds is more than VMD can hold\n", N);
+        return MOLFILE_ERROR;
+        }
 
     // check the bond members before allocating for them, so a false count cannot force a large
     // allocation
@@ -981,8 +1003,22 @@ static int read_gsd_bonds(void* mydata,
     retval = read_chunk(gsd->handle, bonds, 0, "bonds/group", N, 2, CHUNK_INT32);
     for (uint32_t i = 0; retval == GSD_SUCCESS && i < N; ++i)
         {
-        gsd->bond_from[i] = (int)bonds[2 * i] + 1;
-        gsd->bond_to[i] = (int)bonds[2 * i + 1] + 1;
+        // particle indices are below natoms, which is at most INT_MAX, so adding 1 cannot overflow
+        const uint32_t first = bonds[2 * i];
+        const uint32_t second = bonds[2 * i + 1];
+        if (first >= (uint32_t)gsd->natoms || second >= (uint32_t)gsd->natoms)
+            {
+            vmdcon_printf(VMDCON_ERROR,
+                          "gsdplugin) Bond %u joins particles %u and %u, but there are only %d\n",
+                          i,
+                          first,
+                          second,
+                          gsd->natoms);
+            retval = GSD_ERROR_FILE_CORRUPT;
+            break;
+            }
+        gsd->bond_from[i] = (int)first + 1;
+        gsd->bond_to[i] = (int)second + 1;
         }
     SAFE_FREE(bonds);
     if (retval != GSD_SUCCESS)
@@ -1070,6 +1106,14 @@ static int read_gsd_frame(gsd_trajectory_t* gsd,
                       cur_natoms,
                       gsd->frame,
                       gsd->natoms);
+        return MOLFILE_ERROR;
+        }
+    else if (natoms != gsd->natoms)
+        {
+        vmdcon_printf(VMDCON_ERROR,
+                      "gsdplugin) The file has %d particles, but VMD expects %d, aborting.\n",
+                      gsd->natoms,
+                      natoms);
         return MOLFILE_ERROR;
         }
 

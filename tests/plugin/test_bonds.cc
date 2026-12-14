@@ -14,6 +14,21 @@
 #include <string>
 #include <vector>
 
+namespace
+    {
+//! Write a file of two particles joined by one bond between \a group[0] and \a group[1]
+std::string one_bond(const std::string& name, const uint32_t* group)
+    {
+    const uint32_t nbonds = 1;
+    GsdWriter w(name);
+    write_two_particles(w);
+    w.chunk("bonds/N", 1, 1, &nbonds);
+    w.chunk("bonds/group", 1, 2, group);
+    w.end_frame();
+    return w.close();
+    }
+    } // namespace
+
 TEST_CASE("A HOOMD-written file has the expected bond", "[bonds][valid]")
     {
     GSDPlugin p;
@@ -125,6 +140,29 @@ TEST_CASE("A malformed bond count is an error rather than no bonds", "[bonds][ma
     REQUIRE(f.is_open());
     REQUIRE(f.read_structure() == MOLFILE_SUCCESS);
     CHECK(f.read_bonds() == MOLFILE_ERROR);
+    }
+
+TEST_CASE("Bonds that name particles past the last one are rejected", "[bonds][malformed]")
+    {
+    GSDPlugin p;
+
+    SECTION("index one past the end")
+        {
+        const uint32_t group[2] = {0, 2};
+        OpenFile f(p(), one_bond("bonds_past_end", group));
+        REQUIRE(f.is_open());
+        REQUIRE(f.read_structure() == MOLFILE_SUCCESS);
+        CHECK(f.read_bonds() == MOLFILE_ERROR);
+        }
+
+    SECTION("index that wraps to -1 when converted to int")
+        {
+        const uint32_t group[2] = {0, 0xFFFFFFFFu};
+        OpenFile f(p(), one_bond("bonds_index_wraps", group));
+        REQUIRE(f.is_open());
+        REQUIRE(f.read_structure() == MOLFILE_SUCCESS);
+        CHECK(f.read_bonds() == MOLFILE_ERROR);
+        }
     }
 
 TEST_CASE("A bond count without a bond list is an error", "[bonds][malformed]")

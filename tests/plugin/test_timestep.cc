@@ -4,6 +4,7 @@
 
 // read_next_timestep and read_timestep_metadata: box, positions, velocities and step.
 
+#include "ConsoleCapture.h"
 #include "GSDPlugin.h"
 #include "GsdWriter.h"
 #include "OpenFile.h"
@@ -275,6 +276,55 @@ TEST_CASE("Frame chunks of the wrong type are rejected", "[timestep][malformed]"
         REQUIRE(f.is_open());
         REQUIRE(f.read_structure() == MOLFILE_SUCCESS);
         CHECK(f.read_frame(ts, coords, velocities, false) == MOLFILE_ERROR);
+        }
+    }
+
+TEST_CASE("A particle count other than frame 0's is refused", "[timestep][malformed]")
+    {
+    GSDPlugin p;
+
+    SECTION("asked for by the caller")
+        {
+        // VMD passes the count open_file_read reported; a caller asking for fewer particles would
+        // receive more coordinates than it allocated
+        GsdWriter w("timestep_other_count");
+        write_two_particles(w);
+        w.end_frame();
+
+        OpenFile f(p(), w.close());
+        REQUIRE(f.is_open());
+        REQUIRE(f.read_structure() == MOLFILE_SUCCESS);
+
+        std::vector<float> coords(6, 0.0f);
+        molfile_timestep_t ts = molfile_timestep_t();
+        ts.coords = &coords[0];
+        ConsoleCapture console(p());
+        CHECK(p()->read_next_timestep(f.handle(), 1, &ts) == MOLFILE_ERROR);
+        CHECK_THAT(console.messages(),
+                   Catch::Contains("The file has 2 particles, but VMD expects 1"));
+        }
+
+    SECTION("stored in a later frame")
+        {
+        const uint32_t N1 = 3;
+        const float position1[9] = {1, 2, 3, 4, 5, 6, 7, 8, 9};
+        GsdWriter w("timestep_count_changes");
+        write_two_particles(w);
+        w.end_frame();
+        w.chunk("particles/N", 1, 1, &N1);
+        w.chunk("particles/position", 3, 3, position1);
+        w.end_frame();
+
+        OpenFile f(p(), w.close());
+        REQUIRE(f.is_open());
+        REQUIRE(f.read_structure() == MOLFILE_SUCCESS);
+
+        REQUIRE(p()->read_next_timestep(f.handle(), f.natoms(), NULL) == MOLFILE_SUCCESS);
+        molfile_timestep_t ts;
+        std::vector<float> coords, velocities;
+        ConsoleCapture console(p());
+        CHECK(f.read_frame(ts, coords, velocities, false) == MOLFILE_ERROR);
+        CHECK_THAT(console.messages(), Catch::Contains("(3 in frame 1, but 2 in frame 0)"));
         }
     }
 
